@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aiai-kakunin"
+dynamic = ["version"]
+description = "Lists the sources (URLs) Markdown and AsciiDoc documents rest on, with the day each was checked, and which need checking again"
+readme = "README.md"
+requires-python = ">=3.9"
+license = "MIT"
+authors = [{ name = "aiseed-dev" }]
+keywords = ["sources", "citations", "links", "markdown", "asciidoc", "documentation"]
+dependencies = []
+
+[project.scripts]
+kakunin = "aiai_kakunin.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/aiseed-dev/aiai-tools/tree/main/packages/aiai-kakunin"
+Repository = "https://github.com/aiseed-dev/aiai-tools"
+Issues = "https://github.com/aiseed-dev/aiai-tools/issues"
+
+[tool.setuptools.dynamic]
+version = { attr = "aiai_kakunin.__version__" }
+
+[tool.setuptools.packages.find]
+where = ["src"]

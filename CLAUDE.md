@@ -61,7 +61,7 @@ OSS と AI で自分の側に置くためのスキルを置くリポジトリで
 | `kaiin/`、`tsuuchi/`、`renraku/`、`honnin/`、`kagi/`、`minpaku/`、`kanshi/`、`kaiseki/`、`network/`、`router/`、`tenken/` | 事業用のアプリの部品(会員、通知、メッセージ、本人確認、鍵、民泊の受付、VLM 監視、解析、ネットワーク、ルーターと記録、毎日の点検)。`tenken/` は aiai の kougeki と同じ形のアプリ(SKILL.md、docs/ の設計書とマニュアルと試験の手順、標準ライブラリの Python)。`kaiseki/` に解析の受け口(Python、SQLite)とページのスクリプトとテスト。`kaiseki/d1/` は先に作った Cloudflare D1 の広告の見本。認証は `ninshou/` に書き足した |
 | `tryton/` | ERP とは何かと、Tryton 8.0 を自分の PC で動かす手順と、日本の会計(`account_jp`)の計画。`aiai_ja/` は Tryton の日本語(GPL-3.0-or-later、訳は `yaku.csv`、`tsukuru.py` で PO を作る、`trytond_import_ja` で読み込む) |
 | `erpnext/` | ERPNext を自分の PC で動かした手順(設計を読む元)。`aiai_ja/` は訳の追加と修正の Frappe アプリ。`README.md` にライセンスの決まり |
-| `packages/` | flet-tools(aiseed-dev/flet-tools、~/dev/flet-tools)に移した(2026-10-16 に発注者が決めた。aiai-tools は企業向けのスキル、flet-tools は Flet を中心にした Python のパッケージ)。flet-tools が PyPI に出せたら、ここと `.github/workflows/publish-flet-gpumap.yml`、`publish-nc4rs.yml` を消す。それまでは直さない(直すのは flet-tools)。もとは、ほかのアプリでも使える部品のパッケージ(MIT、パッケージごとに PyPI に出す。タグは `<名前>-v<版>`)。`flet-gpumap` は weather の flet-gpufield が元。`nc4rs` は netcdf-rust を PyO3 でつないだ netCDF4 の代わり(試験は netCDF4 と比べる) |
+| `packages/` | Flet 以外のパッケージ(MIT、パッケージごとに PyPI に出す。タグは `<名前>-v<版>`、ワークフローは `.github/workflows/publish-<名前>.yml`)。Flet のパッケージは flet-tools(aiseed-dev/flet-tools)に置く(2026-10-18 に発注者が決めた)。`aiai-kakunin` は `tools/kakunin.py` をパッケージにした物(aiai の版が元。行の日付、`確認日`、フォルダーの指定、`--ignore` と `.kakunin-ignore`)。`nc4rs` は netcdf-rust を PyO3 でつないだ netCDF4 の代わり(試験は netCDF4 と比べる)。`flet-gpumap` は flet-tools に移したので、flet-tools が PyPI に出したら、ここと `publish-flet-gpumap.yml` を消す。cf-publish は、ここに引き取る話が途中 |
 | `tools/kakunin.py` | 出典の URL と確かめた日を集め、確かめ直す物を出す。aiai と同じ |
 | `HOUKOKU.md`、`.github/ISSUE_TEMPLATE/` | 報告のしかたと Issue のひな形 |
 
