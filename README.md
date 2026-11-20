@@ -106,7 +106,7 @@ aiseed.dev の自立編の順です。1 つ終わってから次に進みます�
 | [network](network/) | Linux の PC をルーターにする | systemd-networkd、nftables、dnsmasq、Unbound、WireGuard、hostapd |
 | [router](router/) | 会社のルーターを選び(記録を送れるかが第一)、区画ごとに止められる形に組み、記録を別の機械に置く | syslog(rsyslog)、WireGuard |
 | [tenken](tenken/) | 毎朝、機器に当たる弱点の知らせ(CISA、JVN)と、記録が届いているかを知らせるアプリ | Python の標準ライブラリ、systemd の timer |
-| [jimu](jimu/) | 小さな会社の事務システム(パスキーで入り、役ごとに書類を開け、仕事と届出の期限を 1 つの一覧で見る)。設計書と利用マニュアルを書いた所で、プログラムはまだ | FastAPI、Flet、WebAuthn、追記だけの台帳 |
+| [jimu](jimu/) | 小さな会社の事務システム(パスキーで入り、役ごとに書類を開け、仕事と届出の期限を 1 つの一覧で見る)の一般的な形。経営者、事務の担当者、技術の担当者が、これを元に、会社に合う物を作る。設計書と利用マニュアルを書いた所で、プログラムはまだ | FastAPI、Flet、WebAuthn、追記だけの台帳 |
 
 部品は、次のようにつながります。各フォルダーの `README.md` に、何ができるか、誰が使うか、何を
 決めるかを書いています(`SKILL.md` は AI が読む物です)。
