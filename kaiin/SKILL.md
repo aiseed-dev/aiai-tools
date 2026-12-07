@@ -66,11 +66,11 @@ description: 事業用のアプリで会員を集めて預かる仕組みを作�
   を使い、`people`(ID、メールアドレス、同意した版と日時、使った招待)と `invites`(番号の
   ハッシュ、使った日時)の表を持ちます。偽の Apple と Google を相手に、招待、同意、記録を消す
   までを確かめるテストがあります
-- PocketBase で作るなら、会員を auth のコレクション(`members`)に置き、`invites` のコレクション
-  (番号のハッシュ、使った日時)と、`members` に同意の版と日時の欄を足します。API ルールで、
-  本人は自分の分だけ(`id = @request.auth.id`)、係の人は役割で見られるようにし、本人が役割を
-  書き換えられないよう `@request.body.role:isset = false` を足します。PocketBase には書き出しの
-  道具が無いので、本人の分を出す仕組みは自分で作ります
+- 自分のアプリで作るなら、[api](../api/) の FastAPI と [dodai](../dodai/) の PostgreSQL に、`members`
+  (Apple か Google の利用者の番号 `sub`、メールアドレス、同意した版と日時、使った招待)と `invites`
+  (番号のハッシュ、使った日時)の表を置きます。サインインは [ninshou](../ninshou/) の「会員(お客さん)の
+  サインイン」です。本人は自分の分だけ、係の人は役で見られるよう、API の側で確かめます。本人が自分の
+  役を書き換えられないようにします。本人の分を書き出す口(JSON)も API に作ります
 - 会費を取ると決めたら、決済と、そのときの表示の決まりを、そのときに調べます
 
 ## 出典
@@ -85,7 +85,8 @@ description: 事業用のアプリで会員を集めて預かる仕組みを作�
   「生成 AI サービスの利用に関する注意喚起等」
   (https://www.ppc.go.jp/news/careful_information/230602_AI_utilize_alert/)
 - 住宅宿泊事業法施行規則(https://laws.e-gov.go.jp/law/429M60000900002)第 7 条
-- PocketBase「API rules and filters」(https://pocketbase.io/docs/api-rules-and-filters/)、FAQ
-  (https://pocketbase.io/faq/)。v0.40.4
+- Apple「Verifying a user」(https://developer.apple.com/documentation/signinwithapple/verifying-a-user)、
+  Google「Verify the Google ID token on your server side」
+  (https://developers.google.com/identity/gsi/web/guides/verify-google-id-token)。2026-12-07 に確かめました
 
 2026-10-06 に確かめました。

@@ -13,7 +13,8 @@ aiai tools のスキルで使う物の、確かめた版とライセンスです
 | PostgreSQL + pgvector | pgvector v0.8.6、画像 `pgvector/pgvector:pg18` まで | PostgreSQL License | https://github.com/pgvector/pgvector |
 | DuckDB | v1.5.5 | MIT | https://github.com/duckdb/duckdb |
 | Polars | py-1.44.2 | MIT | https://github.com/pola-rs/polars |
-| PocketBase | v0.40.4 | MIT | https://github.com/pocketbase/pocketbase/releases |
+| OpenLDAP(slapd、Debian 13 の物) | 2.6.10+dfsg-1 | OpenLDAP Public License 2.8 | https://packages.debian.org/trixie/slapd |
+| LemonLDAP::NG(Debian 13 の物) | 2.21.2+ds-1+deb13u4 | GPL-2+ | https://packages.debian.org/trixie/lemonldap-ng |
 | Forgejo | v16.0.5 | GPL-3.0 | https://codeberg.org/forgejo/forgejo/releases |
 | ONLYOFFICE Docs | v9.4.0 | AGPL-3.0 | https://github.com/ONLYOFFICE/DocumentServer/releases |
 | Stalwart | v0.16.24 | AGPL-3.0(独自の SELv2 との二重) | https://github.com/stalwartlabs/stalwart/releases |

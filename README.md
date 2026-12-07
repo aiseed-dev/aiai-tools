@@ -46,9 +46,11 @@ Web の構築も同じです。DNS、ファイアウォール、リバースプ�
   作り直してかまいません
 - 置き換えは 1 つずつ、古い物と並べて動かし、確かめてから切り替えます。全部を一度に
   替えません
-- 認証は 1 か所で持ち、何ができるかは道具ごとに決めます。自分で作るアプリの認証は
-  PocketBase に集め、社員のサインインは Apple ID か Google ID でします。aiai と同じ理由で、
-  Microsoft ID は足しません(認証の相手を 1 つ足すたびに、登録して手入れする所が 1 つ増えます)
+- 認証は 1 か所で持ち、何ができるかは道具ごとに決めます。社員の ID は OpenLDAP(slapd)に置き、
+  Web のサインインは LemonLDAP::NG が OpenID Connect とパスキーで出します。自分で作るアプリも OSS の道具も、
+  そこで人を確かめます。どちらも Debian の部品で、aiai の開発者の ID と同じ形です。事業用のアプリの会員
+  (お客さん)は社員の名簿に入れず、アプリが Apple か Google の ID で確かめます。PocketBase は使いません
+  (ほかの道具に ID を貸せず、パスキーも無く、1.0 の前で作る人が 1 人です。[ninshou](ninshou/))
 - 外のサービスに頼るのは、大きな AI のモデルと、Web サイトの公開(Cloudflare Pages)と、
   メールの中継くらいにします。それ以外は OSS を自分のサーバーで動かします
 - 秘密の値は、AI への依頼にも、このリポジトリにも、会社のリポジトリ([code](code/))にも
@@ -75,13 +77,13 @@ aiseed.dev の自立編の順です。1 つ終わってから次に進みます�
 |---|---|---|---|
 | 0 | [server](server/) | サーバー、Docker、Caddy、DNS、バックアップ | (すべての土台) |
 | 1 | [dodai](dodai/) | SQLite、PostgreSQL + pgvector、DuckDB、Polars | Azure SQL、Cloud SQL、Power BI |
-| 2 | [ninshou](ninshou/) | PocketBase | Entra ID、Google ID |
+| 2 | [ninshou](ninshou/) | OpenLDAP(slapd)と LemonLDAP::NG | Entra ID、Google ID |
 | 3 | [code](code/) | Forgejo | GitHub、SharePoint、Drive |
 | 4 | [bunsho](bunsho/) | OnlyOffice Docs | Office、Docs/Sheets/Slides |
 | 5 | [mail](mail/) | Stalwart | Exchange/Outlook、Gmail |
 | 6 | [kaigi](kaigi/) | Jitsi Meet、Cal.diy、BigBlueButton、Radicale | Teams、Meet、Bookings |
 | 7 | [web](web/) | Cloudflare Pages(aiai の `website/` と cf-publish) | WordPress、Power Pages |
-| 8 | [api](api/) | FastAPI(認証は PocketBase、データは PostgreSQL) | Power Apps、Apps Script、古い基幹の仕組み |
+| 8 | [api](api/) | FastAPI(認証は LemonLDAP::NG の札、データは PostgreSQL) | Power Apps、Apps Script、古い基幹の仕組み |
 | 9 | [jouhou](jouhou/) | OCR、分類、Markdown や adoc への書き起こし | (AI の前の整備) |
 | 10 | [ai](ai/) | Ollama、AnythingLLM、pgvector で RAG | Copilot、Gemini |
 | 11 | [bunseki](bunseki/) | Polars、scikit-learn、LightGBM、SHAP | 表のデータから予測する SaaS |
@@ -95,10 +97,10 @@ aiseed.dev の自立編の順です。1 つ終わってから次に進みます�
 
 | フォルダー | 中身 | 使う物 |
 |---|---|---|
-| [kaiin](kaiin/) | 会員を集めて預かる(招待、同意、本人が見て消せる、漏えいの報告) | aiai の soudan、PocketBase |
+| [kaiin](kaiin/) | 会員を集めて預かる(招待、同意、本人が見て消せる、漏えいの報告) | aiai の soudan、FastAPI と PostgreSQL |
 | [tsuuchi](tsuuchi/) | 通知(取引のメールと Web Push。広告は入れない) | Stalwart、pywebpush |
-| [renraku](renraku/) | メッセージ(会社と会員。会員どうしは届出が要ることがある) | PocketBase |
-| [honnin](honnin/) | 本人確認(民泊と簡易宿所の宿泊者名簿が中心) | PocketBase、Jitsi |
+| [renraku](renraku/) | メッセージ(会社と会員。会員どうしは届出が要ることがある) | FastAPI と PostgreSQL、Server-Sent Events |
+| [honnin](honnin/) | 本人確認(民泊と簡易宿所の宿泊者名簿が中心) | FastAPI と PostgreSQL、Jitsi |
 | [kagi](kagi/) | 鍵(スマートロックで期間を決めた鍵を出して消す) | Matter と Home Assistant、各社の API |
 | [minpaku](minpaku/) | 民泊の受付(受付番号、名簿と顔・身分証、経営者の承認、鍵、偶数月の定期報告。honnin と kagi をつなぐ) | Flet、追記だけの台帳 |
 | [kanshi](kanshi/) | 住宅と空き家の VLM 監視と顔認識 | Frigate、Ollama、OpenCV Zoo |

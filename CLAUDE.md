@@ -17,9 +17,11 @@ OSS と AI で自分の側に置くためのスキルを置くリポジトリで
 - 中心はスキル(`SKILL.md`)。設定の見本(`compose.yaml`、`Caddyfile`)と `.py` は動く例で、
   作り直してよい。今あるファイルは消さない
 - 置き換えは 1 つずつ、古い物と並べて動かし、確かめてから切り替える
-- 認証は、自分で作るアプリの分を PocketBase に集め、社員のサインインは Apple ID と Google ID。
-  Microsoft ID は移る間の選択肢とだけ書く。PocketBase は OpenID Connect の提供者にならないので、
-  OSS の道具の認証はそれぞれが持つ(2026-09-28 に確かめた)
+- 認証は、社員の ID を OpenLDAP(slapd)に置き、Web のサインインは LemonLDAP::NG が OpenID Connect と
+  パスキーで出す。自分で作るアプリも OSS の道具も、そこで人を確かめる。aiai の開発者の ID と同じ形
+  (2026-12-07 に発注者が決めた)。事業用のアプリの会員は社員の名簿に入れず、アプリが Apple か Google の
+  ID で確かめる。PocketBase は使わない(ほかの道具に ID を貸せず、パスキーも無く、1.0 の前で作る人が 1 人。
+  GitHub の置き場は archived)
 - 使う OSS は、OSI の認めたライセンスの物にする。Open WebUI と LobeChat は条件を足した
   ライセンスなので使わず、AI の画面は AnythingLLM(MIT)にする。VLM 監視(`kanshi/`)の
   モデルは、OSI でなくてよい。住宅で住人が使うのは商用でないので、問題は少ない。会社が空き家の

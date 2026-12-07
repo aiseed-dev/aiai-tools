@@ -39,9 +39,9 @@ description: 会社のメールを自分のサーバーの Stalwart に置くの
    * PTR(逆引き): サーバーの IP アドレスから `mail.example.jp` が引けるようにします。
      借りるサーバーの設定の画面で決めます
 4. 社員のアカウントを作ります。管理の画面の Account Manager で作ります。
-   認証を外の OpenID Connect の提供者に任せることもできます(Stalwart の directory の
-   `Oidc`)。PocketBase は提供者になれないので、そうするなら Forgejo などです
-   ([ninshou](../ninshou/) を見てください)
+   社員の ID は [ninshou](../ninshou/) の OpenLDAP(slapd)に置くので、Stalwart の directory の `Ldap` で
+   slapd に bind して確かめます(既定で bind の確かめです)。OpenID Connect の札を確かめる `Oidc` の
+   directory もあります
 5. 読む道具を決めます。PC は Thunderbird(Windows、Mac、Linux)、スマートフォンは
    IMAP に対応した標準のメールのアプリです
 6. 古いメールを写します。`imapsync` で、Microsoft 365 や Gmail から Stalwart に写します。

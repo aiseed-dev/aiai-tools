@@ -38,7 +38,7 @@ description: 会社の文書を Office の外に置くのを手伝う。ファ�
 4. 自分のアプリから開けるようにします。開くには、文書の URL、保存の戻り先(callback)、
    `JWT_SECRET` で署名した設定を、エディターに渡します。同時編集の合わせ込みはエンジンが
    し、直した文書は戻り先に返ってくるので、それをファイルに書き戻します。
-   認証は [ninshou](../ninshou/) の PocketBase に任せ、新しいアカウントを作りません
+   認証は [ninshou](../ninshou/) の LemonLDAP::NG(OpenID Connect)に任せ、新しいアカウントを作りません
 5. 手元で docx と xlsx を直す道具は、aiai と同じく officework([aiai の office](https://github.com/aiseed-dev/aiai/tree/main/office))も
    使えます。ブラウザーで何人かが一緒に直すときは OnlyOffice、1 人が手元で様式を埋めて
    PDF にするときは officework、と分けます

@@ -1,6 +1,6 @@
 ---
 name: aiai-tools-renraku
-description: 事業用のアプリに、会社と会員のやりとり(問い合わせ、連絡)を入れるのを手伝う。PocketBase のリアルタイムで作る。会員どうしのメッセージを入れるときは、関係する法令を調べて先に伝える。会員どうしのやりとりには、ブロックと、通信の秘密を守る通報を作る。
+description: 事業用のアプリに、会社と会員のやりとり(問い合わせ、連絡)を入れるのを手伝う。FastAPI と PostgreSQL で作り、新しいメッセージは Server-Sent Events で画面に届ける。会員どうしのメッセージを入れるときは、関係する法令を調べて先に伝える。会員どうしのやりとりには、ブロックと、通信の秘密を守る通報を作る。
 ---
 
 # やりとりを入れる(メッセージ)
@@ -27,16 +27,18 @@ description: 事業用のアプリに、会社と会員のやりとり(問い合
 ## 手順
 
 1. 何のやりとりかを聞きます(問い合わせ、予約や泊まりの連絡)
-2. PocketBase([ninshou](../ninshou/))に、`threads`(参加者を relation で持つ)と `messages`
-   (スレッド、送った人、本文、添付)を作り、API ルールで参加者だけに絞ります
-   (例: `thread.participants ?= @request.auth.id`。動かして確かめてから使います)
-3. 画面は `pb.collection('messages').subscribe('*', ...)` でリアルタイムに受け取ります。
-   リアルタイムでも、listRule と viewRule に合う人にしか届きません
+2. [dodai](../dodai/) の PostgreSQL に、`threads`(参加者)と `messages`(スレッド、送った人、本文、添付)の
+   表を作ります。読み書きは [api](../api/) の FastAPI を通し、API で参加者だけに絞ります。人は
+   [ninshou](../ninshou/) で確かめます
+3. 画面には、新しいメッセージを Server-Sent Events(HTML の標準、`EventSource`)で届けます。メッセージを
+   書いたら PostgreSQL の `NOTIFY` で知らせ(payload は既定で 8000 バイトより小さく。本文は載せず番号だけ)、
+   API がそれを受けて、そのスレッドの参加者の画面にだけ送ります。FastAPI は 0.135.0 から
+   `EventSourceResponse` を持ちます
 4. 新しいメッセージが来たら、Web Push かメールで知らせます([tsuuchi](../tsuuchi/))
 5. 残す期間と、退会したときの扱いを決めます([kaiin](../kaiin/))
 6. 会員どうしのやりとりを入れるなら、ブロックと通報を作ります
-   * ブロック: `blocks`(ブロックした人、された人)を作り、`messages` の作る規則で、相手に
-     ブロックされている人は送れないようにします。ブロックは本人だけが作って消せます
+   * ブロック: `blocks`(ブロックした人、された人)を作り、メッセージを作るときに、相手に
+     ブロックされている人は送れないようにします(メッセージを作る API で確かめます)。ブロックは本人だけが作って消せます
    * 通報: `reports`(通報した人、通報で送られた文、送った人、理由、日時)を作ります。画面で、
      受け取った人が自分に届いた文を選んで送ります。運営の人が見られるのは `reports` だけで、
      `messages` を読む規則は作りません
@@ -55,7 +57,8 @@ description: 事業用のアプリに、会社と会員のやりとり(問い合
 - 総務省「受信側における送信ドメイン認証技術導入に関する法的な留意点」
   (https://www.soumu.go.jp/main_content/000499986.pdf)
 - 総務省「外部送信規律」(https://www.soumu.go.jp/main_sosiki/joho_tsusin/d_syohi/gaibusoushin_kiritsu.html)
-- PocketBase「Realtime」(https://pocketbase.io/docs/api-realtime/)、「API rules and filters」
-  (https://pocketbase.io/docs/api-rules-and-filters/)。v0.40.4
+- HTML Living Standard「Server-sent events」(https://html.spec.whatwg.org/multipage/server-sent-events.html)、
+  FastAPI「Server-Sent Events」(https://fastapi.tiangolo.com/tutorial/server-sent-events/)、PostgreSQL「NOTIFY」
+  (https://www.postgresql.org/docs/current/sql-notify.html)。2026-12-07 に確かめました
 
 2026-10-12 に確かめました。

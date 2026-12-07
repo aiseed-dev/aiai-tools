@@ -31,9 +31,8 @@ Gmail と Yahoo が求める送信者の決まり(SPF、DKIM、DMARC、逆引き
 2. 送る道を決めます。自分のメールサーバー([mail](../mail/) の Stalwart)から送るか、中継の
    サービス(SMTP リレー)を使うかです。中継を使うと、会員のアドレスを中継の会社に預けるので、
    [kaiin](../kaiin/) の委託として扱います
-3. メールを送ります。アプリのサーバーから SMTP で送ります。PocketBase なら、Settings > Mail
-   settings で SMTP を設定し(既定の sendmail は使いません)、フック(`pb_hooks` の `*.pb.js`)で
-   `$app.newMailClient().send(...)`、決まった時刻の知らせは `cronAdd` で送ります
+3. メールを送ります。アプリのサーバー([api](../api/) の FastAPI)から SMTP で送ります(Python の `smtplib`)。
+   決まった時刻の知らせは、systemd の timer で送ります
 4. Web Push を送ります。画面(Web アプリ)で購読してもらい、購読の情報を会員に付けて置き、
    サーバーから pywebpush(MPL-2.0、2.5.0)で送ります。VAPID の鍵は会社の人が作ります
 5. 届いたかを見ます。迷惑メールの報告率を見て、送った記録を残します
@@ -44,8 +43,6 @@ Gmail と Yahoo が求める送信者の決まり(SPF、DKIM、DMARC、逆引き
   「Sender Best Practices」(https://senders.yahooinc.com/best-practices/)
 - 総務省・消費者庁「特定電子メールの送信等に関するガイドライン」
   (https://www.soumu.go.jp/main_sosiki/joho_tsusin/d_syohi/pdf/m_mail_081114_1.pdf)
-- PocketBase「Sending emails」(https://pocketbase.io/docs/js-sending-emails/)、
-  「Job scheduling」(https://pocketbase.io/docs/js-jobs-scheduling/)。v0.40.4
 - Stalwart(https://github.com/stalwartlabs/stalwart)v0.16.24
 - RFC 8030(https://www.rfc-editor.org/info/rfc8030)、RFC 8291(https://www.rfc-editor.org/info/rfc8291)、
   RFC 8292(https://www.rfc-editor.org/info/rfc8292)。WebKit「Web Push for Web Apps on iOS and iPadOS」
