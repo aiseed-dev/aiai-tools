@@ -65,7 +65,8 @@ OSS と AI で自分の側に置くためのスキルを置くリポジトリで
 | `kitei/` | 小さな会社の決まり(財務規則、就業規則、雇うときに渡す条件の書面、報酬と給与、旅費、文書管理、識別情報の扱い、情報セキュリティ)の、標準の形と注意書き(発注者が 2026-11-20 に決めた形)。会社の実際の値は入れない。2026-11-21 に、aiai の `kigyou/kitei/` から移した(発注者の決め: 会社を作る文書の一般的な物は aiai-tools に置く) |
 | `tryton/` | ERP とは何かと、Tryton 8.0 を自分の PC で動かす手順と、日本の会計(`account_jp`)の計画。`aiai_ja/` は Tryton の日本語(GPL-3.0-or-later、訳は `yaku.csv`、`tsukuru.py` で PO を作る、`trytond_import_ja` で読み込む) |
 | `erpnext/` | ERPNext を自分の PC で動かした手順(設計を読む元)。`aiai_ja/` は訳の追加と修正の Frappe アプリ。`README.md` にライセンスの決まり |
-| `packages/` | Flet 以外のパッケージ(MIT、パッケージごとに PyPI に出す。タグは `<名前>-v<版>`、ワークフローは `.github/workflows/publish-<名前>.yml`)。Flet のパッケージは flet-tools(aiseed-dev/flet-tools)に置く(2026-10-18 に発注者が決めた)。`aiai-kakunin` は `tools/kakunin.py` をパッケージにした物(aiai の版が元。行の日付、`確認日`、フォルダーの指定、`--ignore` と `.kakunin-ignore`)。`nc4rs` は netcdf-rust を PyO3 でつないだ netCDF4 の代わり(試験は netCDF4 と比べる)。`flet-gpumap` は flet-tools に移したので、flet-tools が PyPI に出したら、ここと `publish-flet-gpumap.yml` を消す。cf-publish は、ここに引き取る話が途中 |
+| `packages/` | Flet 以外のパッケージ(MIT、パッケージごとに PyPI に出す。タグは `<名前>-v<版>`、ワークフローは `.github/workflows/publish-<名前>.yml`)。Flet のパッケージは flet-tools(aiseed-dev/flet-tools)に置く(2026-10-18 に発注者が決めた)。`aiai-kakunin` は `tools/kakunin.py` をパッケージにした物(aiai の版が元。行の日付、`確認日`、フォルダーの指定、`--ignore` と `.kakunin-ignore`)。`nc4rs` は netcdf-rust を PyO3 でつないだ netCDF4 の代わり(試験は netCDF4 と比べる)。`flet-gpumap` は flet-tools に移し、flet-tools から PyPI に出たので、ここからは消した(2026-12-12)。Dart と Flutter のパッケージも flet-tools に置く。cf-publish は、ここに引き取る話が途中 |
+| `checks/check.py` | まとめての確かめ(`python checks/check.py [python rust kakunin]`、引数が無ければ全部)。Python の試験と文法、Rust の拡張を組んでの試験、出典に確かめた日があるか。呼び方と出し方は flet-tools の `checks/check.py` と揃える(2026-12-12 に両方の管理者が決めた。変えるときは互いに知らせる)。GitHub では `check.yml` が、main への push、プルリクエスト、毎週月曜の朝に動かす。手元で rust を動かすには `.venv`(conda。maturin、netCDF4、xarray)を使う |
 | `tools/kakunin.py` | 出典の URL と確かめた日を集め、確かめ直す物を出す。aiai と同じ |
 | `HOUKOKU.md`、`.github/ISSUE_TEMPLATE/` | 報告のしかたと Issue のひな形 |
 

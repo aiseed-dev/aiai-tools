@@ -8,5 +8,8 @@ Flet のパッケージは [flet-tools](https://github.com/aiseed-dev/flet-tools
 | パッケージ | 中身 |
 |---|---|
 | [aiai-kakunin](aiai-kakunin/) | 文書の出典(URL)と確かめた日を集め、確かめ直す物を出す(`kakunin` のコマンド) |
-| [flet-gpumap](flet-gpumap/) | GPU で格子データ(気象の予報など)を地図に描く Flet の拡張。flet-tools に移した。flet-tools が PyPI に出したら消す |
 | [nc4rs](nc4rs/) | NetCDF-4 と classic を C を使わずに読み書きする(netCDF4 に近い使い方と xarray)。Rust の netcdf-rust を使う |
+
+flet-gpumap は flet-tools に移し、flet-tools から PyPI に出ました(0.1.0、2026-11-08)。
+
+試験は、リポジトリの一番上で `python checks/check.py` を動かすと、ほかの物とまとめて動きます。

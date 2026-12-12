@@ -5,7 +5,7 @@ NetCDF-4 と classic のファイルを、C を使わずに読み書きする Py
 自動の処理)と、xarray からの読み込み(`engine="nc4rs"`)と書き出し(`nc4rs.to_netcdf`)ができます。
 
 中身は [netcdf-rust](https://github.com/roteiro-gis/netcdf-rust)(Rust の NetCDF と HDF5、
-MIT OR Apache-2.0、0.9.1)を PyO3 でつないだ物です。libnetcdf も libhdf5 も要りません。チャンクの
+MIT OR Apache-2.0、0.9.1)を PyO3 でつないだ物です(上流の最新は 0.13.0。2026-12-12 に確かめました)。libnetcdf も libhdf5 も要りません。チャンクの
 圧縮と展開は並列で、圧縮は速い deflate(zlib-rs)です。
 
 ```python

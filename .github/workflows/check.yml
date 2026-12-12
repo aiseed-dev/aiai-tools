@@ -1,0 +1,31 @@
+name: check
+
+# aiai-tools をまとめて確かめる: Python の試験と文法、Rust の拡張(packages/nc4rs)を組んでの試験、
+# 文書の出典に確かめた日があるか。中身は checks/check.py で、手元でも同じ物が動く。
+# 動かす時は flet-tools の check.yml と揃えた。毎週の実行で、上流が変わって壊れたことに気づく。
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "0 21 * * 0"   # 毎週月曜 6:00(日本の時刻)
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      # Rust は ubuntu-latest に入っている。nc4rs の試験は netCDF4 と比べる
+      - name: Rust の拡張を組んで試すのに要る物
+        run: python -m pip install maturin numpy netCDF4 xarray
+
+      - name: 確かめる
+        run: python checks/check.py

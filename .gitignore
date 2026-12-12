@@ -15,3 +15,4 @@ erpnext/erpnext-ja-starter/
 __pycache__/
 確認の結果.md
 予測.xlsx
+.venv/
