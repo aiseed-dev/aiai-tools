@@ -4,13 +4,16 @@
     python checks/check.py python kakunin   # Python の試験と文法、出典の日付
     python checks/check.py rust             # Rust の拡張を組み、試験を動かす(maturin、numpy、netCDF4、xarray が要る)
 
+packages/ の試験には、それぞれの部品と pytest が要る(.github/workflows/check.yml の一覧)。
+
 呼び方と出し方は flet-tools の checks/check.py と揃える(2026-12-12 に両方の管理者が決めた)。
 what は並べた順ではなく、python、rust、kakunin の順に動かす。失敗しても最後まで続け、最後の行は
 「全部通った」か「通らなかった: …」。終わりのコードは 0 か 1。
 
 調べる物は、リポジトリから探す:
 - python: test_*.py のあるフォルダーで unittest を動かし、ほかの .py は py_compile で文法だけ見る。
-  packages/<名前>/ で Cargo.toml の無い物は、src を道に入れて tests/ を動かす
+  packages/<名前>/ で Cargo.toml の無い物は、src を道に入れて tests/ を動かす(pyproject.toml に
+  pytest があれば pytest、無ければ unittest)
 - rust: packages/<名前>/ で Cargo.toml と pyproject.toml がある物。maturin で wheel を組み、
   仮の場所に入れて tests/ を動かす
 - kakunin: 文書(.md と .adoc)の出典に、確かめた日が付いているか。古さは見ない(古さは、作業を
@@ -68,7 +71,12 @@ def check_python(env: dict) -> list[str]:
     under_packages = [ROOT / "packages"]
     for pkg in packages(rust=False):
         e = dict(env, PYTHONPATH=str(pkg / "src"))
-        if not run([sys.executable, "-m", "unittest", "discover", "-s", "tests"], pkg, e):
+        if "pytest" in (pkg / "pyproject.toml").read_text(encoding="utf-8"):
+            # .pytest_cache をパッケージの中に作らせない
+            cmd = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "tests"]
+        else:
+            cmd = [sys.executable, "-m", "unittest", "discover", "-s", "tests"]
+        if not run(cmd, pkg, e):
             failed.append(f"python {rel(pkg)}")
     test_dirs = sorted({p.parent for p in tracked("test_*.py")
                         if not any(p.is_relative_to(d) for d in under_packages)})

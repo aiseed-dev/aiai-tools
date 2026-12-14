@@ -1,0 +1,49 @@
+name: publish mdit-py-cjk-friendly
+
+# Moved here from aiseed-dev/mdit-py-cjk-friendly on 2026-12-12 (the tag was v*).
+# Publishes packages/mdit-py-cjk-friendly to PyPI via Trusted Publishing (OIDC) when a
+# mdit-py-cjk-friendly-v* tag is pushed. One-time setup on pypi.org: Publishing -> add
+# publisher to the existing project "mdit-py-cjk-friendly" -> GitHub aiseed-dev/aiai-tools, workflow
+# publish-mdit-py-cjk-friendly.yml, environment pypi.
+
+on:
+  push:
+    tags: ["mdit-py-cjk-friendly-v*"]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: packages/mdit-py-cjk-friendly
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: The tests pass
+        run: |
+          python -m pip install pytest "markdown-it-py<4"
+          PYTHONPATH=src python -m pytest -q -p no:cacheprovider tests
+      - run: pip install build
+      - run: python -m build
+      - name: The tag matches the built version
+        run: ls dist/*.whl | grep -- "-${GITHUB_REF_NAME#mdit-py-cjk-friendly-v}-"
+      - run: unzip -l dist/*.whl | grep "mdit_py_cjk_friendly/__init__.py"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: packages/mdit-py-cjk-friendly/dist/
+
+  pypi:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write  # Trusted Publishing
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
