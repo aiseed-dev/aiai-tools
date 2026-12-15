@@ -18,6 +18,11 @@
 
 ## 2. リポジトリ構成（この dev/cf-publish/ が新リポジトリになる）
 
+2026-12-12 に `aiseed-dev/aiai-tools` の `packages/cf-publish` へ移った(履歴は写していない。元の
+`aiseed-dev/cf-publish` はアーカイブ)。今は、試験は aiai-tools の `checks/check.py`(`check.yml`)が
+ほかのパッケージとまとめて動かし、公開は `.github/workflows/publish-cf-publish.yml` がする。
+下の図は移る前の形。
+
 ```
 cf-publish/
 ├── pyproject.toml          # hatchling / MIT / console script: cf-publish
@@ -83,21 +88,25 @@ assets 系は公式リファレンス外）。方針:
 
 ## 6. 公開手順（外部作業はユーザー、準備はローカルで完了させる）
 
-1. **ローカル（こちらで実施）**: 上記構成一式＋テスト＋`uv build` で wheel/sdist
-   生成・インストール・`--help` 起動まで検証
-2. **ユーザー**: GitHub に `aiseed-dev/cf-publish` を作成し push
-3. **ユーザー**: PyPI で Trusted Publishing を設定（アカウント → Publishing →
-   GitHub `aiseed-dev/cf-publish` の `publish.yml` を登録）→ タグ `v0.1.0` を push
-   すると CI が公開。手動なら `uv publish`
+移った後(2026-12-12 から)の手順。0.3.1 までは、移る前の `aiseed-dev/cf-publish` から
+タグ `v<版>` で出した。
+
+1. **ローカル**: `src/cf_publish/__init__.py` の `__version__` と CHANGELOG.md を直し、
+   aiai-tools の一番上で `python checks/check.py python` が通ることを確かめてコミット
+2. **発注者（一度だけ）**: PyPI の cf-publish → Publishing で、GitHub
+   `aiseed-dev/aiai-tools`、ワークフロー `publish-cf-publish.yml`、environment `pypi` を
+   登録する(前の `aiseed-dev/cf-publish` の `publish.yml` の登録は外す)
+3. **発注者**: push して、タグ `cf-publish-v<版>`(例 `cf-publish-v0.3.2`)を push すると
+   CI が試験し、タグと版が合うかを見て公開する
 4. **conda-forge（PyPI 公開後）**: `grayskull pypi cf-publish` でレシピ生成 →
    `conda-forge/staged-recipes` へ PR（noarch: python、deps とも conda-forge 済み）。
    レビューは通常数日〜数週。マージ後は feedstock が自動で追随
 
-## 7. 判断が必要な点
+## 7. 判断が必要だった点(どれも決着した)
 
-- パッケージ名 `cf-publish` で確定してよいか（空きは確認済み）
-- GitHub の置き場所は aiseed-dev org でよいか
-- v0.1 に R2 を入れず Pages 専念でよいか（推奨: 入れない）
+- パッケージ名は `cf-publish` に決まった(PyPI に出した最初の版は 0.2.0、移る前の最後は 0.3.1。2026-12-16 に確かめました)
+- 置き場所は aiseed-dev の `cf-publish` に決まり、2026-12-12 に `aiai-tools/packages/` へ移った
+- v0.1 は Pages だけにし、R2 は v0.2 で入れた(8.)
 
 ## 8. v0.2: `cf-publish r2 sync`（2026-07-07 着手）
 
