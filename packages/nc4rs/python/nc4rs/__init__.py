@@ -288,7 +288,17 @@ class Variable:
         return value
 
     def chunking(self):
-        return self._ds._chunks.get(self.name, "contiguous")
+        if self.name in self._ds._chunks:
+            return self._ds._chunks[self.name]
+        chunks, _ = self._ds._storage().get(self.name, (None, []))
+        return list(chunks[: len(self.dimensions)]) if chunks else "contiguous"
+
+    def filters(self):
+        """The compression of the variable, as netCDF4's Variable.filters() gives it."""
+        _, filters = self._ds._storage().get(self.name, (None, []))
+        ids = dict(filters)
+        return {"zlib": 1 in ids, "szip": 4 in ids, "zstd": False, "bzip2": False, "blosc": False,
+                "shuffle": 2 in ids, "complevel": (ids.get(1) or [0])[0], "fletcher32": 3 in ids}
 
     def __repr__(self):
         dims = ", ".join(self.dimensions)
@@ -303,6 +313,7 @@ class Dataset:
         self._reader = None
         self._writer = None
         self._chunks = {}
+        self._stored = None
         self.dimensions = {}
         self.variables = {}
         self._attrs = {}
@@ -327,6 +338,12 @@ class Dataset:
             self._writer = Writer(self.filepath_, format)
         else:
             raise ValueError(f"mode {mode!r} is not supported (use 'r' or 'w')")
+
+    def _storage(self):
+        # Chunks and filters of what was read; read once, when first asked
+        if self._stored is None:
+            self._stored = self._reader.storage() if self._reader is not None else {}
+        return self._stored
 
     def _measure_unlimited(self):
         # netcdf-rust gives 0 for the length of an unlimited dimension in NetCDF-4.

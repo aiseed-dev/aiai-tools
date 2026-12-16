@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::BufWriter;
 
-use netcdf_core::{NcAttrValue, NcSliceInfo, NcSliceInfoElem, NcType};
+use netcdf_core::{NcAttrValue, NcFormat, NcSliceInfo, NcSliceInfoElem, NcType};
 use netcdf_reader::NcFile;
 use netcdf_writer::{DimensionId, NcFileBuilder, NcWriteFormat, NcWriteOptions, VariableId};
 use pyo3::exceptions::{PyIOError, PyKeyError, PyValueError};
@@ -165,13 +165,31 @@ fn from_bytes<T: Plain>(b: &[u8]) -> PyResult<Vec<T>> {
 #[pyclass(module = "nc4rs._nc4rs")]
 struct Reader {
     f: NcFile,
+    path: String,
 }
 
 #[pymethods]
 impl Reader {
     #[new]
     fn new(path: &str) -> PyResult<Self> {
-        Ok(Reader { f: NcFile::open(path).map_err(io_err)? })
+        Ok(Reader { f: NcFile::open(path).map_err(io_err)?, path: path.to_string() })
+    }
+
+    /// {name: (chunk shape or None, [(filter id, parameters)])} of the NetCDF-4 variables.
+    /// Classic files have neither, so this is empty for them.
+    #[allow(clippy::type_complexity)]
+    fn storage(&self) -> PyResult<HashMap<String, (Option<Vec<u32>>, Vec<(u16, Vec<u32>)>)>> {
+        let mut out = HashMap::new();
+        if !matches!(self.f.format(), NcFormat::Nc4 | NcFormat::Nc4Classic) {
+            return Ok(out);
+        }
+        let h = hdf5_reader::Hdf5File::open(&self.path).map_err(io_err)?;
+        for v in self.f.variables().map_err(io_err)? {
+            let Ok(d) = h.dataset(v.name()) else { continue };
+            let filters = d.filters().iter().map(|f| (f.id, f.client_data.clone())).collect();
+            out.insert(v.name().to_string(), (d.chunks(), filters));
+        }
+        Ok(out)
     }
 
     fn format(&self) -> String {

@@ -201,6 +201,7 @@ name = "nc4rs"
 version = "0.1.0"
 dependencies = [
  "flate2",
+ "hdf5-reader",
  "ndarray",
  "netcdf-core",
  "netcdf-reader",

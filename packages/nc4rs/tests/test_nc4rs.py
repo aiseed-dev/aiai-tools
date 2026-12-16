@@ -83,6 +83,36 @@ class Nc4rs(unittest.TestCase):
             ds["q"].set_auto_maskandscale(False)
             np.testing.assert_array_equal(ds["q"][:], raw)
 
+    def test_chunks_and_compression_are_read_and_kept(self):
+        p, q = self.path("z.nc"), self.path("z2.nc")
+        with netCDF4.Dataset(p, "w") as ds:
+            ds.createDimension("y", 30)
+            ds.createDimension("x", 40)
+            ds.createVariable("a", "f4", ("y", "x"), zlib=True, complevel=3, shuffle=True,
+                              chunksizes=(10, 20))[:] = RNG.random((30, 40))
+            ds.createVariable("b", "i2", ("y", "x"), zlib=True, complevel=6, shuffle=False,
+                              chunksizes=(30, 40))[:] = 7
+            ds.createVariable("c", "f8", ("x",))[:] = np.arange(40)  # contiguous
+        with netCDF4.Dataset(p) as ref, nc4rs.Dataset(p) as ds:
+            for name in ("a", "b", "c"):
+                self.assertEqual(ds[name].chunking(), ref[name].chunking(), name)
+                got, want = ds[name].filters(), ref[name].filters()
+                for k in ("zlib", "shuffle", "complevel", "fletcher32"):
+                    self.assertEqual(bool(got[k]) if k != "complevel" else got[k],
+                                     bool(want[k]) if k != "complevel" else want[k], (name, k))
+        # xarray gets the same encoding as from its netCDF4 backend, so writing back keeps it
+        keys = ("zlib", "complevel", "shuffle", "chunksizes")
+        with xr.open_dataset(p, engine="nc4rs") as a, xr.open_dataset(p, engine="netcdf4") as b:
+            for name in ("a", "b"):
+                self.assertEqual({k: a[name].encoding.get(k) for k in keys},
+                                 {k: b[name].encoding.get(k) for k in keys}, name)
+            nc4rs.to_netcdf(a.load(), q)
+        with netCDF4.Dataset(q) as out:
+            self.assertEqual(out["a"].chunking(), [10, 20])
+            self.assertTrue(out["a"].filters()["zlib"])
+            self.assertEqual(out["b"].filters()["complevel"], 6)
+            self.assertFalse(out["b"].filters()["shuffle"])
+
     def test_xarray_reads_the_same(self):
         p = self.path("c.nc")
         ds0 = xr.Dataset(

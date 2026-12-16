@@ -56,6 +56,11 @@ class Nc4rsStore(AbstractDataStore):
             chunks = v.chunking()
             if chunks != "contiguous":
                 encoding["chunksizes"] = tuple(chunks)
+                # As xarray's netCDF4 backend does, so that writing it back keeps the compression
+                f = v.filters()
+                encoding.update(zlib=f["zlib"], shuffle=f["shuffle"], fletcher32=f["fletcher32"])
+                if f["zlib"]:
+                    encoding["complevel"] = f["complevel"]
             data = indexing.LazilyIndexedArray(Nc4rsArray(self, v))
             out[name] = xr.Variable(v.dimensions, data, dict(v._attrs), encoding)
         return out

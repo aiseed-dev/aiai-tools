@@ -1000,6 +1000,11 @@ impl Dataset {
     }
 
     /// Chunk dimensions, if the dataset is chunked.
+    /// The filters (deflate, shuffle, ...) the chunks of this dataset are written with, in order.
+    pub fn filters(&self) -> &[crate::messages::filter_pipeline::FilterDescription] {
+        self.filters.as_ref().map_or(&[], |p| p.filters.as_slice())
+    }
+
     pub fn chunks(&self) -> Option<Vec<u32>> {
         match &self.layout {
             DataLayout::Chunked { dims, .. } => Some(dims.clone()),

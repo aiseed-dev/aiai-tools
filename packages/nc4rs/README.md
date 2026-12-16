@@ -27,6 +27,10 @@ ds = xr.open_dataset("t.nc", engine="nc4rs")
 nc4rs.to_netcdf(ds, "out.nc", encoding={"t": {"zlib": True}})
 ```
 
+xarray で読むと、netCDF4 で読んだときと同じく、チャンクと圧縮の設定(`chunksizes`、`zlib`、`complevel`、
+`shuffle`)が `encoding` に入ります。そのまま書き戻すと、同じ圧縮になります。netCDF4 の `Variable` と同じく、
+`chunking()` と `filters()` でも見られます。
+
 ## 速さ(2026-10-14、24 コアの PC、Python から)
 
 ECMWF Open Data の 0.25° 全球 1 ステップ(int16、shuffle、deflate 4)で、netCDF4 1.7.4(libnetcdf)と
@@ -38,7 +42,7 @@ netCDF4 で書いた物と同じになります。
 | 読み、変数を 1 つずつ(scale と欠測を含む) | 1.4 倍 | 1.5 倍 |
 | 読み、`read_many` | 2.4 倍 | 1.5 倍 |
 | xarray の `load()` | 1.1 倍 | 1.4 倍 |
-| xarray からの書き出し | 2.4 倍 | 2.3 倍 |
+| xarray からの書き出し(圧縮あり。2026-12-17 に 0.13.0 で測り直した) | 2.1 倍 | 2.3 倍 |
 
 Rust だけで測ると、書きは 6.6〜10.9 倍、読みは 5.5〜6.7 倍です。Python からでは、scale と欠測の
 処理(numpy)と xarray の符号化が、ほかの時間の多くを占めます。
