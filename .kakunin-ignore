@@ -2,3 +2,4 @@
 github\.com/aiseed-dev/
 aiai\.aiseed\.dev(/|$)
 weather\.time-j\.net(/|$)
+pypi\.org/project/(aiai-kakunin|nc4rs|cf-publish|mdit-py-cjk-friendly|pywashi|pyasciidoc)/

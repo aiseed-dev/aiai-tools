@@ -1,0 +1,49 @@
+name: publish pyasciidoc
+
+# Moved here from aiseed-dev/pyasciidoc on 2026-12-17 (the tag was v*).
+# Publishes packages/pyasciidoc to PyPI via Trusted Publishing (OIDC) when a
+# pyasciidoc-v* tag is pushed. One-time setup on pypi.org: Publishing -> add
+# publisher to the existing project "pyasciidoc" -> GitHub aiseed-dev/aiai-tools, workflow
+# publish-pyasciidoc.yml, environment pypi.
+
+on:
+  push:
+    tags: ["pyasciidoc-v*"]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: packages/pyasciidoc
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: The tests pass
+        run: |
+          python -m pip install pytest "markdown-it-py<4"
+          PYTHONPATH=src:../mdit-py-cjk-friendly/src python -m pytest -q -p no:cacheprovider tests
+      - run: pip install build
+      - run: python -m build
+      - name: The tag matches the built version
+        run: ls dist/*.whl | grep -- "-${GITHUB_REF_NAME#pyasciidoc-v}-"
+      - run: unzip -l dist/*.whl | grep "pyasciidoc/__init__.py"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: packages/pyasciidoc/dist/
+
+  pypi:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write  # Trusted Publishing
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1

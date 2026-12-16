@@ -12,7 +12,7 @@ what は並べた順ではなく、python、rust、kakunin の順に動かす。
 
 調べる物は、リポジトリから探す:
 - python: test_*.py のあるフォルダーで unittest を動かし、ほかの .py は py_compile で文法だけ見る。
-  packages/<名前>/ で Cargo.toml の無い物は、src を道に入れて tests/ を動かす(pyproject.toml に
+  packages/<名前>/ で Cargo.toml の無い物は、src を道に入れて(ほかのパッケージの src も)tests/ を動かす(pyproject.toml に
   pytest があれば pytest、無ければ unittest)
 - rust: packages/<名前>/ で Cargo.toml と pyproject.toml がある物。maturin で wheel を組み、
   仮の場所に入れて tests/ を動かす
@@ -69,8 +69,11 @@ def run(cmd: list[str], cwd: Path, env: dict | None = None) -> bool:
 def check_python(env: dict) -> list[str]:
     failed = []
     under_packages = [ROOT / "packages"]
+    # どのパッケージも、ほかのパッケージの src を道に入れて試す(pywashi は mdit-py-cjk-friendly と
+    # pyasciidoc を使う)。PyPI の版でなく、このリポジトリの今の物どうしで合うかを見る
+    srcs = os.pathsep.join(str(p / "src") for p in packages(rust=False))
     for pkg in packages(rust=False):
-        e = dict(env, PYTHONPATH=str(pkg / "src"))
+        e = dict(env, PYTHONPATH=str(pkg / "src") + os.pathsep + srcs)
         if "pytest" in (pkg / "pyproject.toml").read_text(encoding="utf-8"):
             # .pytest_cache をパッケージの中に作らせない
             cmd = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "tests"]
