@@ -58,7 +58,10 @@ description: 会社や事務所、民泊の建物のネットワークを、ル�
    置きます。それ以外なら、ONU の直後に置けます。会社が決めます
 3. PC を用意します。LAN の口は 2 つ以上です(1 つなら、管理型のスイッチと VLAN で分けます)。
    Ubuntu の LTS を入れます([server](../server/))
-4. 設定を下書きします。すべてテキストのファイルで、会社のリポジトリ([code](../code/))に置きます
+4. 設定を下書きします。すべてテキストのファイルで、会社のリポジトリ([code](../code/))に置きます。
+   正はリポジトリのファイルです。PC にはそこから入れ、PC の上で手で直しません(手で足した設定は、
+   次に入れたときに消えます)。通してよい通信を足すときも、先にリポジトリを直します。毎日、PC で
+   動いている設定(`nft list ruleset` など)とリポジトリの物を突き合わせ、違えば知らせます
    * `/etc/systemd/network/`: WAN と LAN の `.network`、トンネルと VLAN の `.netdev`。
      LAN の側に `IPMasquerade=ipv4` と `IPv6SendRA=yes`、WAN の側に DHCPv6-PD
    * `/etc/nftables.conf`: input と forward を既定で落とし(`policy drop`)、行きの続き
