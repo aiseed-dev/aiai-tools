@@ -1,6 +1,6 @@
 ---
 name: aiai-tools-web
-description: 会社の Web サイトを静的なページにして Cloudflare Pages で公開するのを手伝う。作り方は aiai の website のスキルと同じ。Python だけで公開するときは cf-publish、いまの CMS から移すときは aiseed-migration-kit を参照する。
+description: 会社の Web サイトを静的なページにして Cloudflare Pages で公開するのを手伝う。作り方は aiai の website のスキルと同じ。Python だけで公開するときは cf-publish を使う。いまのサイトから移すときは、会社の値打ちを拾うことから始める。
 ---
 
 # Web を公開する(Cloudflare Pages)
@@ -30,12 +30,13 @@ description: 会社の Web サイトを静的なページにして Cloudflare Pa
      ブランチで見て、それから本番にします。確かめた HTML と公開した HTML が同じになります
 3. 公開の方法を決めます
    * GitHub か GitLab のリポジトリを Pages につなぐ: aiai の website のスキルの 7 のとおりです
-   * Python だけで上げる: cf-publish(aiseed-dev/cf-publish、MIT、PyPI)を使うと、wrangler も
+   * Python だけで上げる: cf-publish(aiai tools の [packages/cf-publish](../packages/cf-publish/)、MIT、PyPI)を使うと、wrangler も
      Node.js も要りません。`cf-publish ./_site --project サイトの名前` で上がります。
      変わったファイルだけを送ります。pip で入れるので、名前と出どころを伝えて許しを得ます
-4. いまの CMS から移すときは、aiseed-migration-kit(aiseed-dev/aiseed-migration-kit、AGPL-3.0)を
-   参照します。取り込む(ingest)、分ける(classify)、Markdown にする(convert)、作る(build)、
-   配る(publish)の流れです。変換は下書きで、人が仕上げます。aiai tools はそれを写しません
+4. いまのサイト(WordPress などの CMS)から移すときは、初めに、今のサイトに載っている会社の値打ちを
+   拾って並べます。沿革と続いた年数、製品と技術、認定や特許や受賞、現場と製品の写真、会社概要の数字です。
+   古い体裁に埋もれて読まれていないだけのことが多いからです。弱いところの指摘からは始めず、並べた物を
+   見ながら、何を前に出すかを会社の人と決めます。ページは AI に Markdown に下書きさせ、人が仕上げます
 5. お問い合わせは、aiai の website のスキルの 8 のとおり、Workers と R2 で受けます。
    名前が要る物は [api](../api/) で受けます
 6. DNS は Cloudflare で会社のドメインにつなぎます。メールのレコード([mail](../mail/))は
@@ -45,8 +46,9 @@ description: 会社の Web サイトを静的なページにして Cloudflare Pa
 
 - aiai の website のスキルと README(https://github.com/aiseed-dev/aiai/tree/main/website)。Cloudflare の制限と料金の出典は
   そちらにあります
-- aiseed-dev/cf-publish(https://github.com/aiseed-dev/cf-publish)、
-  aiseed-dev/aiseed-migration-kit(https://github.com/aiseed-dev/aiseed-migration-kit)
+- cf-publish(aiai tools の packages/cf-publish。2026-12-12 に aiseed-dev/cf-publish から移った)
+- 参考(アーカイブ): aiseed-dev/aiseed-migration-kit(https://github.com/aiseed-dev/aiseed-migration-kit)の
+  DESIGN.md の 18「概要(outline)」。手順 4 の考えの元。2026-12-16 に確かめました
 - aiseed.dev「Webを公開する」(https://aiseed.dev/ai-native-ways/software/web/)。CC BY 4.0
 
 2026-09-28 に確かめました。
