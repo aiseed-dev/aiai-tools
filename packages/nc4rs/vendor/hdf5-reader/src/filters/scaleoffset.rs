@@ -163,7 +163,7 @@ fn decompress_inner(
         .checked_mul(params.size)
         .ok_or_else(|| filter_error("scaleoffset output size overflowed"))?;
     validate_output_limit(total_size, max_output_len)?;
-    let mut out = vec![0u8; total_size];
+    let mut out = super::zeroed_output(total_size, "scaleoffset")?;
 
     if minbits == full_width_bits {
         let payload_end = HEADER_SIZE
@@ -249,7 +249,7 @@ fn unpack_packed(
             .checked_mul(packed.size)
             .ok_or_else(|| filter_error("scaleoffset output offset overflowed"))?;
         let slice = out
-            .get_mut(offset..offset + packed.size)
+            .get_mut(offset..offset.saturating_add(packed.size))
             .ok_or_else(|| filter_error("scaleoffset output range is out of bounds"))?;
 
         match packed.native_order {

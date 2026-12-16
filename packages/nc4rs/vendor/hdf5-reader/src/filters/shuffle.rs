@@ -19,8 +19,8 @@ pub fn unshuffle(data: &[u8], element_size: usize) -> Vec<u8> {
     let complete = n_elements * element_size;
     let mut output = vec![0u8; data.len()];
 
-    // 2・4・8 バイトの要素（int16・int32/float32・float64）は、各バイト面を zip で並べて写す。
-    // 添字の範囲検査が消えて、汎用の二重ループのおよそ 2 倍速い。
+    // Walk whole byte planes with zip/chunks_exact instead of indexing with bounds checks:
+    // about twice as fast as the generic double loop. 2- and 4-byte elements get their own arms.
     match element_size {
         2 => {
             let (b0, b1) = data[..complete].split_at(n_elements);
@@ -108,7 +108,11 @@ mod tests {
         for es in [2usize, 3, 4, 8] {
             for len in [es, es * 7, es * 7 + 1, es * 1000 + es - 1] {
                 let original: Vec<u8> = (0..len).map(|i| (i * 31 % 251) as u8).collect();
-                assert_eq!(unshuffle(&shuffle(&original, es), es), original, "es={es} len={len}");
+                assert_eq!(
+                    unshuffle(&shuffle(&original, es), es),
+                    original,
+                    "es={es} len={len}"
+                );
             }
         }
     }

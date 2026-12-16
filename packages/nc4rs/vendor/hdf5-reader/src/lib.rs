@@ -52,6 +52,7 @@ use memmap2::Mmap;
 
 use cache::ChunkCache;
 use error::{Error, Result};
+use global_heap::{GlobalHeapCache, GlobalHeapCollection};
 use group::Group;
 use messages::HdfMessage;
 use object_header::ObjectHeader;
@@ -60,7 +61,7 @@ use storage::DynStorage;
 use superblock::Superblock;
 
 // Re-exports
-pub use attribute_api::Attribute;
+pub use attribute_api::{Attribute, RawAttribute};
 pub use cache::ChunkCacheStats;
 use dataset::DatasetTemplate;
 pub use dataset::{Dataset, DatasetChunk, DatasetChunkIterator, SliceInfo, SliceInfoElem};
@@ -76,9 +77,40 @@ pub use storage::{
     RangeRequestStorage, Storage, StorageBuffer,
 };
 
+/// Default largest decoded chunk a dataset read will allocate: 256 MiB.
+///
+/// Real HDF5 writers keep chunks far smaller (h5py and netCDF target about
+/// 1-4 MiB). The bound applies before any buffer for the chunk is allocated,
+/// and each parallel decode worker can hold one such chunk.
+pub const DEFAULT_MAX_CHUNK_BYTES: usize = 256 * 1024 * 1024;
+/// Largest decoded chunk the HDF5 format permits (chunk sizes are 32-bit).
+pub const HDF5_MAX_CHUNK_BYTES: usize = u32::MAX as usize;
+
+/// Default largest decoded selection one dataset read will allocate:
+/// unlimited.
+///
+/// A dataset's extent comes from the file, so callers reading untrusted files
+/// should set [`OpenOptions::max_read_bytes`] to what they can afford.
+pub const DEFAULT_MAX_READ_BYTES: usize = usize::MAX;
+
+/// Default largest object header, across all of its chunks, the reader will
+/// read: 64 MiB.
+///
+/// Real object headers are a few KiB; each message is at most 64 KiB and
+/// attributes past a handful move to dense storage outside the header. The
+/// bound applies before each header chunk is read, so continuation chunks
+/// that overlap or repeat cannot multiply the bytes parsed for one object.
+pub const DEFAULT_MAX_OBJECT_HEADER_BYTES: usize = 64 * 1024 * 1024;
+
+/// Default byte capacity of a file's chunk cache (64 MiB).
+pub const DEFAULT_CHUNK_CACHE_BYTES: usize = 64 * 1024 * 1024;
+/// Default number of chunk cache slots.
+pub const DEFAULT_CHUNK_CACHE_SLOTS: usize = 521;
+
 /// Configuration options for opening an HDF5 file.
 pub struct OpenOptions {
     /// Maximum bytes for the chunk cache. Default: 64 MiB.
+    /// Zero disables both chunk retention and the optional 32 MiB hot-array copy.
     pub chunk_cache_bytes: usize,
     /// Maximum number of chunk cache slots. Default: 521.
     pub chunk_cache_slots: usize,
@@ -89,17 +121,88 @@ pub struct OpenOptions {
     pub external_file_resolver: Option<Arc<dyn ExternalFileResolver>>,
     /// Optional resolver for HDF5 external links.
     pub external_link_resolver: Option<Arc<dyn ExternalLinkResolver>>,
+    /// Largest decoded chunk (chunk dimensions times element size) a read
+    /// may allocate. Larger chunks are refused with [`Error::ResourceLimit`]
+    /// before allocation. Default: [`DEFAULT_MAX_CHUNK_BYTES`]; values above
+    /// [`HDF5_MAX_CHUNK_BYTES`] are clamped to it.
+    pub max_chunk_bytes: usize,
+    /// Largest decoded selection (selected elements times the dataset's
+    /// element size) one read call may allocate, for `read_array*`,
+    /// `read_slice*`, `read_rows_columns_chunked*`, `read_raw_bytes`,
+    /// `read_native_bytes`, `read_string` and `read_strings`. Larger
+    /// selections are refused with [`Error::ResourceLimit`] before
+    /// allocation. Reads into caller-provided buffers are not limited.
+    /// Default: [`DEFAULT_MAX_READ_BYTES`] (unlimited).
+    pub max_read_bytes: usize,
+    /// Largest object header, summed over its first chunk and every
+    /// continuation chunk, the reader will read and parse. Larger headers
+    /// are refused with [`Error::ResourceLimit`] before the chunk that would
+    /// exceed the limit is read. Default: [`DEFAULT_MAX_OBJECT_HEADER_BYTES`].
+    pub max_object_header_bytes: usize,
 }
 
 impl Default for OpenOptions {
     fn default() -> Self {
         OpenOptions {
-            chunk_cache_bytes: 64 * 1024 * 1024,
-            chunk_cache_slots: 521,
+            chunk_cache_bytes: DEFAULT_CHUNK_CACHE_BYTES,
+            chunk_cache_slots: DEFAULT_CHUNK_CACHE_SLOTS,
             filter_registry: None,
             external_file_resolver: None,
             external_link_resolver: None,
+            max_chunk_bytes: DEFAULT_MAX_CHUNK_BYTES,
+            max_read_bytes: DEFAULT_MAX_READ_BYTES,
+            max_object_header_bytes: DEFAULT_MAX_OBJECT_HEADER_BYTES,
         }
+    }
+}
+
+impl OpenOptions {
+    /// Set [`OpenOptions::chunk_cache_bytes`].
+    pub fn with_chunk_cache_bytes(mut self, chunk_cache_bytes: usize) -> Self {
+        self.chunk_cache_bytes = chunk_cache_bytes;
+        self
+    }
+
+    /// Set [`OpenOptions::chunk_cache_slots`].
+    pub fn with_chunk_cache_slots(mut self, chunk_cache_slots: usize) -> Self {
+        self.chunk_cache_slots = chunk_cache_slots;
+        self
+    }
+
+    /// Set [`OpenOptions::filter_registry`].
+    pub fn with_filter_registry(mut self, filter_registry: FilterRegistry) -> Self {
+        self.filter_registry = Some(filter_registry);
+        self
+    }
+
+    /// Set [`OpenOptions::external_file_resolver`].
+    pub fn with_external_file_resolver(mut self, resolver: Arc<dyn ExternalFileResolver>) -> Self {
+        self.external_file_resolver = Some(resolver);
+        self
+    }
+
+    /// Set [`OpenOptions::external_link_resolver`].
+    pub fn with_external_link_resolver(mut self, resolver: Arc<dyn ExternalLinkResolver>) -> Self {
+        self.external_link_resolver = Some(resolver);
+        self
+    }
+
+    /// Set [`OpenOptions::max_chunk_bytes`].
+    pub fn with_max_chunk_bytes(mut self, max_chunk_bytes: usize) -> Self {
+        self.max_chunk_bytes = max_chunk_bytes;
+        self
+    }
+
+    /// Set [`OpenOptions::max_read_bytes`].
+    pub fn with_max_read_bytes(mut self, max_read_bytes: usize) -> Self {
+        self.max_read_bytes = max_read_bytes;
+        self
+    }
+
+    /// Set [`OpenOptions::max_object_header_bytes`].
+    pub fn with_max_object_header_bytes(mut self, max_object_header_bytes: usize) -> Self {
+        self.max_object_header_bytes = max_object_header_bytes;
+        self
     }
 }
 
@@ -426,16 +529,49 @@ pub(crate) struct FileContext {
     pub(crate) superblock: Superblock,
     pub(crate) chunk_cache: Arc<ChunkCache>,
     pub(crate) header_cache: HeaderCache,
+    pub(crate) old_groups: parking_lot::Mutex<HashMap<u64, Arc<group::OldGroupEntries>>>,
+    pub(crate) global_heaps: parking_lot::Mutex<GlobalHeapCache>,
     pub(crate) dataset_path_cache: Arc<parking_lot::Mutex<HashMap<String, Arc<DatasetTemplate>>>>,
+    pub(crate) dataset_object_cache: parking_lot::Mutex<HashMap<u64, Arc<DatasetTemplate>>>,
     pub(crate) filter_registry: Arc<FilterRegistry>,
     pub(crate) external_file_resolver: Option<Arc<dyn ExternalFileResolver>>,
     pub(crate) external_link_resolver: Option<Arc<dyn ExternalLinkResolver>>,
     pub(crate) external_file_cache: parking_lot::Mutex<HashMap<String, DynStorage>>,
+    pub(crate) max_chunk_bytes: usize,
+    pub(crate) max_read_bytes: usize,
+    pub(crate) max_object_header_bytes: usize,
     sohm_table: OnceLock<std::result::Result<Option<SharedMessageTableRef>, String>>,
     full_file_cache: OnceLock<StorageBuffer>,
 }
 
 impl FileContext {
+    pub(crate) fn resolve_vlen_reference_bytes(
+        &self,
+        reference: &[u8],
+        base_element_size: usize,
+    ) -> Result<Vec<u8>> {
+        let mut cursor = io::Cursor::new(reference);
+        let count = cursor.read_u32_le()? as usize;
+        let address = cursor.read_offset(self.superblock.offset_size)?;
+        let index = cursor.read_u32_le()?;
+        if io::Cursor::is_undefined_offset(address, self.superblock.offset_size) || index == 0 {
+            return Ok(Vec::new());
+        }
+        let index = u16::try_from(index)
+            .map_err(|_| Error::InvalidData("vlen heap object index exceeds u16".into()))?;
+        let bytes = count
+            .checked_mul(base_element_size)
+            .ok_or_else(|| Error::InvalidData("vlen sequence byte size overflows".into()))?;
+        let heap = self.global_heap(address)?;
+        let object = heap.get_object(index).ok_or_else(|| {
+            Error::InvalidData(format!("missing vlen heap object {index} at {address:#x}"))
+        })?;
+        let data = object.data.get(..bytes).ok_or_else(|| {
+            Error::InvalidData("vlen heap object is shorter than its reference".into())
+        })?;
+        Ok(data.to_vec())
+    }
+
     pub(crate) fn read_range(&self, offset: u64, len: usize) -> Result<StorageBuffer> {
         self.storage.read_range(offset, len)
     }
@@ -457,6 +593,22 @@ impl FileContext {
             .clone())
     }
 
+    /// The global heap collection at `address`, parsed at most once while it stays cached.
+    pub(crate) fn global_heap(&self, address: u64) -> Result<Arc<GlobalHeapCollection>> {
+        if let Some(collection) = self.global_heaps.lock().get(address) {
+            return Ok(collection);
+        }
+
+        let collection = Arc::new(GlobalHeapCollection::parse_at_storage(
+            self.storage.as_ref(),
+            address,
+            self.superblock.offset_size,
+            self.superblock.length_size,
+        )?);
+        self.global_heaps.lock().insert(address, collection.clone());
+        Ok(collection)
+    }
+
     pub(crate) fn get_or_parse_header(&self, addr: u64) -> Result<Arc<ObjectHeader>> {
         {
             let cache = self.header_cache.lock();
@@ -465,22 +617,49 @@ impl FileContext {
             }
         }
 
-        let mut hdr = ObjectHeader::parse_at_storage(
+        let mut hdr = ObjectHeader::parse_at_storage_with_limit(
             self.storage.as_ref(),
             addr,
             self.superblock.offset_size,
             self.superblock.length_size,
+            self.max_object_header_bytes,
         )?;
         hdr.resolve_shared_messages_storage_with_sohm(
             self.storage.as_ref(),
             self.superblock.offset_size,
             self.superblock.length_size,
+            self.max_object_header_bytes,
             |heap_id, message_type| self.resolve_sohm_message(heap_id, message_type),
         )?;
         let arc = Arc::new(hdr);
         let mut cache = self.header_cache.lock();
         cache.insert(addr, Arc::clone(&arc));
         Ok(arc)
+    }
+
+    /// Parse the object header at `addr` again, bypassing the header cache,
+    /// and record the exact datatype encodings parsed for it, including those
+    /// of shared messages it refers to.
+    pub(crate) fn parse_header_capturing(
+        &self,
+        addr: u64,
+    ) -> Result<(ObjectHeader, messages::CapturedEncodings)> {
+        let capture = messages::RawCapture::start();
+        let mut hdr = ObjectHeader::parse_at_storage_with_limit(
+            self.storage.as_ref(),
+            addr,
+            self.superblock.offset_size,
+            self.superblock.length_size,
+            self.max_object_header_bytes,
+        )?;
+        hdr.resolve_shared_messages_storage_with_sohm(
+            self.storage.as_ref(),
+            self.superblock.offset_size,
+            self.superblock.length_size,
+            self.max_object_header_bytes,
+            |heap_id, message_type| self.resolve_sohm_message(heap_id, message_type),
+        )?;
+        Ok((hdr, capture.finish()))
     }
 
     fn resolve_sohm_message(
@@ -517,11 +696,12 @@ impl FileContext {
         let Some(extension_address) = self.superblock.extension_address else {
             return Ok(None);
         };
-        let extension = ObjectHeader::parse_at_storage(
+        let extension = ObjectHeader::parse_at_storage_with_limit(
             self.storage.as_ref(),
             extension_address,
             self.superblock.offset_size,
             self.superblock.length_size,
+            self.max_object_header_bytes,
         )?;
 
         let shared_table = extension.messages.iter().find_map(|message| match message {
@@ -562,6 +742,10 @@ impl FileContext {
 impl Hdf5File {
     fn from_storage_impl(storage: DynStorage, options: OpenOptions) -> Result<Self> {
         let superblock = Superblock::parse_from_storage(storage.as_ref())?;
+        let storage: DynStorage = match superblock.base_address {
+            0 => storage,
+            base => Arc::new(storage::OffsetStorage::new(storage, base)),
+        };
         let cache = Arc::new(ChunkCache::new(
             options.chunk_cache_bytes,
             options.chunk_cache_slots,
@@ -576,11 +760,17 @@ impl Hdf5File {
                 superblock,
                 chunk_cache: cache,
                 header_cache: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+                old_groups: Default::default(),
+                global_heaps: Default::default(),
                 dataset_path_cache: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+                dataset_object_cache: Default::default(),
                 filter_registry: Arc::new(registry),
                 external_file_resolver,
                 external_link_resolver,
                 external_file_cache: parking_lot::Mutex::new(HashMap::new()),
+                max_chunk_bytes: options.max_chunk_bytes.min(HDF5_MAX_CHUNK_BYTES),
+                max_read_bytes: options.max_read_bytes,
+                max_object_header_bytes: options.max_object_header_bytes,
                 sohm_table: OnceLock::new(),
                 full_file_cache: OnceLock::new(),
             }),
@@ -615,6 +805,26 @@ impl Hdf5File {
     /// Open an HDF5 file from an owned byte vector without copying.
     pub fn from_vec(data: Vec<u8>) -> Result<Self> {
         Self::from_vec_with_options(data, OpenOptions::default())
+    }
+
+    /// Open an HDF5 file from shared bytes without copying them. The caller can keep its own
+    /// handle, to open the same bytes again or read them otherwise.
+    pub fn from_shared_bytes(data: Arc<[u8]>) -> Result<Self> {
+        Self::from_shared_bytes_with_options(data, OpenOptions::default())
+    }
+
+    /// [`Self::from_shared_bytes`] with custom options.
+    pub fn from_shared_bytes_with_options(data: Arc<[u8]>, options: OpenOptions) -> Result<Self> {
+        Self::from_storage_with_options(Arc::new(BytesStorage::from_shared(data)), options)
+    }
+
+    /// Open an HDF5 file from the bytes of any owner (a `Box<[u8]>`, a `bytes::Bytes`, ...)
+    /// without copying them.
+    pub fn from_owner<T>(owner: T, options: OpenOptions) -> Result<Self>
+    where
+        T: AsRef<[u8]> + Send + Sync + 'static,
+    {
+        Self::from_storage_with_options(Arc::new(BytesStorage::from_owner(owner)), options)
     }
 
     /// Open an HDF5 file from an owned byte vector with custom options.
@@ -733,6 +943,119 @@ impl Hdf5File {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn testdata(name: &str) -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../testdata/hdf5")
+            .join(name)
+    }
+
+    #[test]
+    fn old_group_cache_is_filled_once_and_does_not_keep_the_file() {
+        let path = testdata("old_format_large_group.h5");
+        if !path.exists() {
+            eprintln!("SKIPPED: fixture old_format_large_group.h5 not found");
+            return;
+        }
+        let file = Hdf5File::open(path).unwrap();
+        let weak = Arc::downgrade(&file.context);
+        let g = file.root_group().unwrap();
+        let names = g.member_names().unwrap();
+        let objects = g.members().unwrap();
+        let group_names: Vec<String> = objects.0.iter().map(|g| g.name().to_string()).collect();
+        let dataset_names: Vec<String> = objects.1.iter().map(|d| d.name().to_string()).collect();
+        assert_eq!(names, (group_names, dataset_names));
+        assert_eq!(file.context.old_groups.lock().len(), 1);
+        assert_eq!(g.member_names().unwrap(), names);
+        assert_eq!(file.context.old_groups.lock().len(), 1);
+        drop(objects);
+        drop(g);
+        drop(file);
+        assert!(
+            weak.upgrade().is_none(),
+            "the group cache must not keep the file context alive"
+        );
+    }
+
+    #[test]
+    fn old_group_cache_does_not_hold_its_lock_during_storage_reads() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct LockProbeStorage {
+            inner: crate::storage::BytesStorage,
+            context: parking_lot::Mutex<Option<std::sync::Weak<FileContext>>>,
+            checked_reads: AtomicUsize,
+            locked_reads: AtomicUsize,
+        }
+
+        impl crate::storage::Storage for LockProbeStorage {
+            fn len(&self) -> u64 {
+                self.inner.len()
+            }
+
+            fn read_range(&self, offset: u64, len: usize) -> crate::error::Result<StorageBuffer> {
+                if let Some(context) = self.context.lock().as_ref().and_then(|weak| weak.upgrade())
+                {
+                    self.checked_reads.fetch_add(1, Ordering::Relaxed);
+                    if context.old_groups.try_lock().is_none() {
+                        self.locked_reads.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                self.inner.read_range(offset, len)
+            }
+        }
+
+        let path = testdata("old_format_large_group.h5");
+        if !path.exists() {
+            eprintln!("SKIPPED: fixture old_format_large_group.h5 not found");
+            return;
+        }
+        let storage = Arc::new(LockProbeStorage {
+            inner: crate::storage::BytesStorage::new(std::fs::read(path).unwrap()),
+            context: parking_lot::Mutex::new(None),
+            checked_reads: AtomicUsize::new(0),
+            locked_reads: AtomicUsize::new(0),
+        });
+        let file = Hdf5File::from_storage(storage.clone()).unwrap();
+        *storage.context.lock() = Some(Arc::downgrade(&file.context));
+
+        file.root_group().unwrap().member_names().unwrap();
+        assert!(storage.checked_reads.load(Ordering::Relaxed) > 0);
+        assert_eq!(storage.locked_reads.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn empty_group_does_not_read_unused_heap_segment() {
+        let path = testdata("old_format_empty_heap_past_eof.h5");
+        if !path.exists() {
+            eprintln!("SKIPPED: fixture old_format_empty_heap_past_eof.h5 not found");
+            return;
+        }
+        let file = Hdf5File::open(path).unwrap();
+        assert!(file.root_group().unwrap().members().unwrap().0.is_empty());
+        assert_eq!(
+            file.root_group().unwrap().member_names().unwrap(),
+            (vec![], vec![])
+        );
+    }
+    #[test]
+    fn open_options_builder_sets_every_field() {
+        let opts = OpenOptions::default()
+            .with_chunk_cache_bytes(1024)
+            .with_chunk_cache_slots(7)
+            .with_filter_registry(FilterRegistry::new())
+            .with_max_chunk_bytes(4096)
+            .with_max_read_bytes(8192)
+            .with_max_object_header_bytes(16384);
+        assert_eq!(opts.chunk_cache_bytes, 1024);
+        assert_eq!(opts.chunk_cache_slots, 7);
+        assert!(opts.filter_registry.is_some());
+        assert!(opts.external_file_resolver.is_none());
+        assert!(opts.external_link_resolver.is_none());
+        assert_eq!(opts.max_chunk_bytes, 4096);
+        assert_eq!(opts.max_read_bytes, 8192);
+        assert_eq!(opts.max_object_header_bytes, 16384);
+    }
 
     #[test]
     fn open_options_default() {

@@ -11,6 +11,7 @@
 use std::collections::HashSet;
 
 use crate::checksum::jenkins_lookup3;
+use crate::chunk_index::ChunkQuery;
 use crate::error::{Error, Result};
 use crate::io::Cursor;
 use crate::storage::Storage;
@@ -380,7 +381,8 @@ fn parse_record(
                 )));
             }
             let address = cursor.read_offset(offset_size)?;
-            let chunk_size = cursor.read_length(chunk_size_len as u8)?;
+            // The chunk-size field is 1–8 bytes wide (sized to the chunk), not a "length".
+            let chunk_size = cursor.read_uvar(chunk_size_len)?;
             let filter_mask = cursor.read_u32_le()?;
             let offsets = read_scaled_chunk_offsets(cursor, ndims_val, ndims, chunk_dims)?;
             BTreeV2Record::ChunkedFiltered {
@@ -457,25 +459,46 @@ fn read_scaled_chunk_offsets(
     Ok(offsets)
 }
 
-fn record_matches_chunk_bounds(
+fn record_chunk_offsets(record: &BTreeV2Record) -> Option<&[u64]> {
+    match record {
+        BTreeV2Record::ChunkedNonFiltered { offsets, .. }
+        | BTreeV2Record::ChunkedFiltered { offsets, .. } => Some(offsets),
+        _ => None,
+    }
+}
+
+fn record_matches_chunks(
     record: &BTreeV2Record,
     chunk_dims: &[u32],
-    chunk_bounds: Option<(&[u64], &[u64])>,
+    chunks: ChunkQuery<'_>,
 ) -> bool {
-    let Some((first_chunk, last_chunk)) = chunk_bounds else {
+    record_chunk_offsets(record).is_none_or(|offsets| chunks.matches(offsets, chunk_dims))
+}
+
+/// Whether child `child_index` of an internal node, whose records lie between
+/// the node's records `child_index - 1` and `child_index`, may hold a chunk
+/// the query collects.
+fn child_may_match_chunks(
+    records: &[BTreeV2Record],
+    child_index: usize,
+    chunk_dims: &[u32],
+    chunks: ChunkQuery<'_>,
+) -> bool {
+    if chunks.set.is_none() {
         return true;
+    }
+    let bound = |index: usize| records.get(index).map(record_chunk_offsets);
+    let low = match child_index.checked_sub(1).map(bound) {
+        Some(Some(None)) => return true,
+        Some(Some(Some(offsets))) => Some(offsets),
+        _ => None,
     };
-
-    let offsets = match record {
-        BTreeV2Record::ChunkedNonFiltered { offsets, .. }
-        | BTreeV2Record::ChunkedFiltered { offsets, .. } => offsets,
-        _ => return true,
+    let high = match bound(child_index) {
+        Some(None) => return true,
+        Some(Some(offsets)) => Some(offsets),
+        None => None,
     };
-
-    offsets.iter().enumerate().all(|(dim, offset)| {
-        let chunk_index = *offset / u64::from(chunk_dims[dim]);
-        chunk_index >= first_chunk[dim] && chunk_index <= last_chunk[dim]
-    })
+    chunks.may_contain_between(low, high, chunk_dims)
 }
 
 fn record_matches_link_name_hash(record: &BTreeV2Record, target_hash: Option<u32>) -> bool {
@@ -490,11 +513,11 @@ fn record_matches_link_name_hash(record: &BTreeV2Record, target_hash: Option<u32
 fn record_matches_query(
     record: &BTreeV2Record,
     chunk_dims: &[u32],
-    chunk_bounds: Option<(&[u64], &[u64])>,
+    chunks: ChunkQuery<'_>,
     link_name_hash: Option<u32>,
 ) -> bool {
     record_matches_link_name_hash(record, link_name_hash)
-        && record_matches_chunk_bounds(record, chunk_dims, chunk_bounds)
+        && record_matches_chunks(record, chunk_dims, chunks)
 }
 
 fn link_name_hash(record: &BTreeV2Record) -> Option<u32> {
@@ -514,9 +537,9 @@ fn child_may_match_link_name_hash(
     };
 
     let lower_matches = child_index == 0
-        || link_name_hash(&records[child_index - 1]).map_or(true, |hash| target_hash >= hash);
+        || link_name_hash(&records[child_index - 1]).is_none_or(|hash| target_hash >= hash);
     let upper_matches = child_index == records.len()
-        || link_name_hash(&records[child_index]).map_or(true, |hash| target_hash <= hash);
+        || link_name_hash(&records[child_index]).is_none_or(|hash| target_hash <= hash);
     lower_matches && upper_matches
 }
 
@@ -543,17 +566,10 @@ fn enter_btree_v2_node(visited: &mut HashSet<u64>, address: u64) -> Result<()> {
 // ---------------------------------------------------------------------------
 
 /// Compute the number of bytes needed to represent `max_records` as an
-/// unsigned integer (used for child-node record counts in internal nodes).
+/// unsigned integer (used for the record counts in internal nodes). Any byte
+/// width is possible, as in libhdf5's `H5VM_limit_enc_size`.
 fn num_records_size(max_records: u64) -> usize {
-    if max_records <= 0xFF {
-        1
-    } else if max_records <= 0xFFFF {
-        2
-    } else if max_records <= 0xFFFF_FFFF {
-        4
-    } else {
-        8
-    }
+    (max_records.max(1).ilog2() / 8 + 1) as usize
 }
 
 /// Compute the maximum number of records that fit in a leaf node.
@@ -566,33 +582,40 @@ fn max_leaf_records(node_size: u32, record_size: u16) -> u64 {
     ((node_size - overhead) / record_size as u32) as u64
 }
 
-/// Compute the maximum number of records that fit in an internal node.
-/// This depends on the pointer size (offset_size) and the number-of-records
-/// encoding for child nodes, which makes it recursive in principle. We use
-/// an iterative approach.
-fn max_internal_records(
-    node_size: u32,
-    record_size: u16,
-    offset_size: u8,
-    max_child_records: u64,
-) -> u64 {
+/// Compute the maximum number of records that fit in an internal node whose
+/// child pointers take `pointer_size` bytes each.
+fn max_internal_records(node_size: u32, record_size: u16, pointer_size: u64) -> u64 {
     // Internal node overhead: signature(4) + version(1) + type(1) + checksum(4) = 10
-    let overhead = 10u32;
-    if node_size <= overhead || record_size == 0 {
+    // n * record_size + (n + 1) * pointer_size + overhead <= node_size
+    let reserved = 10 + pointer_size;
+    if u64::from(node_size) <= reserved || record_size == 0 {
         return 0;
     }
-    let available = (node_size - overhead) as u64;
-    // Each entry in an internal node is: record(record_size) + child_pointer(offset_size) + num_records(var)
-    let nrec_size = num_records_size(max_child_records) as u64;
-    let entry_size = record_size as u64 + offset_size as u64 + nrec_size;
-    // There is one more child pointer + num_records than records.
-    // So: n * record_size + (n+1) * (offset_size + nrec_size) <= available
-    // => n * (record_size + offset_size + nrec_size) + offset_size + nrec_size <= available
-    let extra = offset_size as u64 + nrec_size;
-    if available <= extra {
-        return 0;
+    (u64::from(node_size) - reserved) / (u64::from(record_size) + pointer_size)
+}
+
+/// Widths of the two record counts stored beside each child pointer of an
+/// internal node at `depth`: the records in the child, and, above depth 1, the
+/// records in the child and everything below it.
+///
+/// As in libhdf5's `H5B2__hdr_init`, the first is sized for a full leaf at every
+/// depth, because a leaf holds the most records, and the second for the most
+/// records a subtree of that height can hold.
+fn child_count_sizes(header: &BTreeV2Header, offset_size: u8, depth: u16) -> (usize, usize) {
+    let leaf_records = max_leaf_records(header.node_size, header.record_size);
+    let child_size = num_records_size(leaf_records);
+
+    let mut subtree_records = leaf_records;
+    let mut total_size = 0;
+    for _ in 1..depth {
+        let pointer_size = u64::from(offset_size) + (child_size + total_size) as u64;
+        let records = max_internal_records(header.node_size, header.record_size, pointer_size);
+        subtree_records = (records + 1)
+            .saturating_mul(subtree_records)
+            .saturating_add(records);
+        total_size = num_records_size(subtree_records);
     }
-    (available - extra) / entry_size
+    (child_size, total_size)
 }
 
 fn node_checksum_bounds(
@@ -671,7 +694,7 @@ fn parse_leaf_node(
     length_size: u8,
     ndims: Option<u32>,
     chunk_dims: &[u32],
-    chunk_bounds: Option<(&[u64], &[u64])>,
+    chunks: ChunkQuery<'_>,
     link_name_hash: Option<u32>,
     num_records: u16,
     heap_id_len: usize,
@@ -710,7 +733,7 @@ fn parse_leaf_node(
             chunk_dims,
             heap_id_len,
         )?;
-        if record_matches_query(&record, chunk_dims, chunk_bounds, link_name_hash) {
+        if record_matches_query(&record, chunk_dims, chunks, link_name_hash) {
             records.push(record);
         }
     }
@@ -736,7 +759,7 @@ fn parse_internal_node(
     length_size: u8,
     ndims: Option<u32>,
     chunk_dims: &[u32],
-    chunk_bounds: Option<(&[u64], &[u64])>,
+    chunks: ChunkQuery<'_>,
     link_name_hash: Option<u32>,
     num_records: u16,
     depth: u16,
@@ -776,21 +799,7 @@ fn parse_internal_node(
         )));
     }
 
-    // Compute max records for children to know the encoding size for
-    // child record counts.
-    let max_child_records = if depth == 1 {
-        max_leaf_records(header.node_size, header.record_size)
-    } else {
-        // For deeper trees, compute iteratively.
-        let leaf_max = max_leaf_records(header.node_size, header.record_size);
-        let mut prev_max = leaf_max;
-        for _ in 1..depth {
-            prev_max =
-                max_internal_records(header.node_size, header.record_size, offset_size, prev_max);
-        }
-        prev_max
-    };
-    let nrec_bytes = num_records_size(max_child_records);
+    let (nrec_bytes, total_nrec_bytes) = child_count_sizes(header, offset_size, depth);
 
     // Read records and child pointers interleaved:
     // child[0], record[0], child[1], record[1], ..., record[n-1], child[n]
@@ -824,14 +833,6 @@ fn parse_internal_node(
     // Whether to include a "total records" field for each child.
     // This is present when depth > 1.
     let has_total_records = depth > 1;
-    // total_records encoding size for deeper nodes
-    let total_nrec_bytes = if has_total_records {
-        // Total records in a sub-tree — need enough bytes to hold the
-        // maximum total records. We use length_size as an upper bound.
-        length_size as usize
-    } else {
-        0
-    };
 
     let mut child_addresses = Vec::with_capacity(num_children);
     let mut child_nrecords = Vec::with_capacity(num_children);
@@ -863,6 +864,7 @@ fn parse_internal_node(
         let child_addr = child_addresses[i];
         if !Cursor::is_undefined_offset(child_addr, offset_size)
             && child_may_match_link_name_hash(&node_records, i, link_name_hash)
+            && child_may_match_chunks(&node_records, i, chunk_dims, chunks)
         {
             let child_nrec = child_nrecords[i];
             if child_depth == 0 {
@@ -876,7 +878,7 @@ fn parse_internal_node(
                     length_size,
                     ndims,
                     chunk_dims,
-                    chunk_bounds,
+                    chunks,
                     link_name_hash,
                     child_nrec,
                     heap_id_len,
@@ -891,7 +893,7 @@ fn parse_internal_node(
                     length_size,
                     ndims,
                     chunk_dims,
-                    chunk_bounds,
+                    chunks,
                     link_name_hash,
                     child_nrec,
                     child_depth,
@@ -902,7 +904,7 @@ fn parse_internal_node(
             }
         }
 
-        if record_matches_query(record, chunk_dims, chunk_bounds, link_name_hash) {
+        if record_matches_query(record, chunk_dims, chunks, link_name_hash) {
             records.push(record.clone());
         }
     }
@@ -911,6 +913,7 @@ fn parse_internal_node(
     let final_child_addr = child_addresses[final_child_index];
     if !Cursor::is_undefined_offset(final_child_addr, offset_size)
         && child_may_match_link_name_hash(&node_records, final_child_index, link_name_hash)
+        && child_may_match_chunks(&node_records, final_child_index, chunk_dims, chunks)
     {
         let child_nrec = child_nrecords[final_child_index];
         if child_depth == 0 {
@@ -924,7 +927,7 @@ fn parse_internal_node(
                 length_size,
                 ndims,
                 chunk_dims,
-                chunk_bounds,
+                chunks,
                 link_name_hash,
                 child_nrec,
                 heap_id_len,
@@ -939,7 +942,7 @@ fn parse_internal_node(
                 length_size,
                 ndims,
                 chunk_dims,
-                chunk_bounds,
+                chunks,
                 link_name_hash,
                 child_nrec,
                 child_depth,
@@ -977,7 +980,10 @@ pub fn collect_btree_v2_records(
         length_size,
         ndims,
         chunk_dims,
-        chunk_bounds,
+        ChunkQuery {
+            bounds: chunk_bounds,
+            set: None,
+        },
         None,
     )
 }
@@ -990,7 +996,7 @@ fn collect_btree_v2_records_with_link_hash(
     length_size: u8,
     ndims: Option<u32>,
     chunk_dims: &[u32],
-    chunk_bounds: Option<(&[u64], &[u64])>,
+    chunks: ChunkQuery<'_>,
     link_name_hash: Option<u32>,
 ) -> Result<Vec<BTreeV2Record>> {
     if Cursor::is_undefined_offset(header.root_node_address, offset_size) {
@@ -1020,7 +1026,7 @@ fn collect_btree_v2_records_with_link_hash(
             length_size,
             ndims,
             chunk_dims,
-            chunk_bounds,
+            chunks,
             link_name_hash,
             header.num_records_in_root,
             heap_id_len,
@@ -1036,7 +1042,7 @@ fn collect_btree_v2_records_with_link_hash(
             length_size,
             ndims,
             chunk_dims,
-            chunk_bounds,
+            chunks,
             link_name_hash,
             header.num_records_in_root,
             header.depth,
@@ -1065,8 +1071,31 @@ pub(crate) fn collect_btree_v2_link_name_hash_records(
         length_size,
         None,
         &[],
-        None,
+        ChunkQuery::default(),
         Some(target_hash),
+    )
+}
+
+/// Collect the records of a B-tree v2 from random-access storage, skipping
+/// children that cannot hold a chunk `query` collects.
+pub(crate) fn collect_btree_v2_records_query_storage(
+    storage: &dyn Storage,
+    header: &BTreeV2Header,
+    offset_size: u8,
+    length_size: u8,
+    ndims: Option<u32>,
+    chunk_dims: &[u32],
+    query: ChunkQuery<'_>,
+) -> Result<Vec<BTreeV2Record>> {
+    collect_btree_v2_records_storage_with_link_hash(
+        storage,
+        header,
+        offset_size,
+        length_size,
+        ndims,
+        chunk_dims,
+        query,
+        None,
     )
 }
 
@@ -1087,7 +1116,10 @@ pub fn collect_btree_v2_records_storage(
         length_size,
         ndims,
         chunk_dims,
-        chunk_bounds,
+        ChunkQuery {
+            bounds: chunk_bounds,
+            set: None,
+        },
         None,
     )
 }
@@ -1100,7 +1132,7 @@ fn collect_btree_v2_records_storage_with_link_hash(
     length_size: u8,
     ndims: Option<u32>,
     chunk_dims: &[u32],
-    chunk_bounds: Option<(&[u64], &[u64])>,
+    chunks: ChunkQuery<'_>,
     link_name_hash: Option<u32>,
 ) -> Result<Vec<BTreeV2Record>> {
     if Cursor::is_undefined_offset(header.root_node_address, offset_size) {
@@ -1126,7 +1158,7 @@ fn collect_btree_v2_records_storage_with_link_hash(
             length_size,
             ndims,
             chunk_dims,
-            chunk_bounds,
+            chunks,
             link_name_hash,
             header.num_records_in_root,
             heap_id_len,
@@ -1141,7 +1173,7 @@ fn collect_btree_v2_records_storage_with_link_hash(
             length_size,
             ndims,
             chunk_dims,
-            chunk_bounds,
+            chunks,
             link_name_hash,
             header.num_records_in_root,
             header.depth,
@@ -1169,7 +1201,7 @@ pub(crate) fn collect_btree_v2_link_name_hash_records_storage(
         length_size,
         None,
         &[],
-        None,
+        ChunkQuery::default(),
         Some(target_hash),
     )
 }
@@ -1183,7 +1215,7 @@ fn parse_leaf_node_storage(
     length_size: u8,
     ndims: Option<u32>,
     chunk_dims: &[u32],
-    chunk_bounds: Option<(&[u64], &[u64])>,
+    chunks: ChunkQuery<'_>,
     link_name_hash: Option<u32>,
     num_records: u16,
     heap_id_len: usize,
@@ -1201,7 +1233,7 @@ fn parse_leaf_node_storage(
         length_size,
         ndims,
         chunk_dims,
-        chunk_bounds,
+        chunks,
         link_name_hash,
         num_records,
         heap_id_len,
@@ -1218,7 +1250,7 @@ fn parse_internal_node_storage(
     length_size: u8,
     ndims: Option<u32>,
     chunk_dims: &[u32],
-    chunk_bounds: Option<(&[u64], &[u64])>,
+    chunks: ChunkQuery<'_>,
     link_name_hash: Option<u32>,
     num_records: u16,
     depth: u16,
@@ -1260,18 +1292,7 @@ fn parse_internal_node_storage(
         )));
     }
 
-    let max_child_records = if depth == 1 {
-        max_leaf_records(header.node_size, header.record_size)
-    } else {
-        let leaf_max = max_leaf_records(header.node_size, header.record_size);
-        let mut prev_max = leaf_max;
-        for _ in 1..depth {
-            prev_max =
-                max_internal_records(header.node_size, header.record_size, offset_size, prev_max);
-        }
-        prev_max
-    };
-    let nrec_bytes = num_records_size(max_child_records);
+    let (nrec_bytes, total_nrec_bytes) = child_count_sizes(header, offset_size, depth);
 
     let mut node_records = Vec::with_capacity(num_records as usize);
     for _ in 0..num_records {
@@ -1290,11 +1311,6 @@ fn parse_internal_node_storage(
 
     let num_children = usize::from(num_records) + 1;
     let has_total_records = depth > 1;
-    let total_nrec_bytes = if has_total_records {
-        usize::from(length_size)
-    } else {
-        0
-    };
 
     let mut child_addresses = Vec::with_capacity(num_children);
     let mut child_nrecords = Vec::with_capacity(num_children);
@@ -1320,6 +1336,7 @@ fn parse_internal_node_storage(
         let child_addr = child_addresses[i];
         if !Cursor::is_undefined_offset(child_addr, offset_size)
             && child_may_match_link_name_hash(&node_records, i, link_name_hash)
+            && child_may_match_chunks(&node_records, i, chunk_dims, chunks)
         {
             let child_nrec = child_nrecords[i];
             if child_depth == 0 {
@@ -1332,7 +1349,7 @@ fn parse_internal_node_storage(
                     length_size,
                     ndims,
                     chunk_dims,
-                    chunk_bounds,
+                    chunks,
                     link_name_hash,
                     child_nrec,
                     heap_id_len,
@@ -1347,7 +1364,7 @@ fn parse_internal_node_storage(
                     length_size,
                     ndims,
                     chunk_dims,
-                    chunk_bounds,
+                    chunks,
                     link_name_hash,
                     child_nrec,
                     child_depth,
@@ -1358,7 +1375,7 @@ fn parse_internal_node_storage(
             }
         }
 
-        if record_matches_query(record, chunk_dims, chunk_bounds, link_name_hash) {
+        if record_matches_query(record, chunk_dims, chunks, link_name_hash) {
             records.push(record.clone());
         }
     }
@@ -1367,6 +1384,7 @@ fn parse_internal_node_storage(
     let final_child_addr = child_addresses[final_child_index];
     if !Cursor::is_undefined_offset(final_child_addr, offset_size)
         && child_may_match_link_name_hash(&node_records, final_child_index, link_name_hash)
+        && child_may_match_chunks(&node_records, final_child_index, chunk_dims, chunks)
     {
         let child_nrec = child_nrecords[final_child_index];
         if child_depth == 0 {
@@ -1379,7 +1397,7 @@ fn parse_internal_node_storage(
                 length_size,
                 ndims,
                 chunk_dims,
-                chunk_bounds,
+                chunks,
                 link_name_hash,
                 child_nrec,
                 heap_id_len,
@@ -1394,7 +1412,7 @@ fn parse_internal_node_storage(
                 length_size,
                 ndims,
                 chunk_dims,
-                chunk_bounds,
+                chunks,
                 link_name_hash,
                 child_nrec,
                 child_depth,
@@ -1618,7 +1636,33 @@ mod tests {
         assert_eq!(num_records_size(255), 1);
         assert_eq!(num_records_size(256), 2);
         assert_eq!(num_records_size(65535), 2);
-        assert_eq!(num_records_size(65536), 4);
+        assert_eq!(num_records_size(65536), 3);
+        assert_eq!(num_records_size(0xFF_FFFF), 3);
+        assert_eq!(num_records_size(0x100_0000), 4);
+        assert_eq!(num_records_size(u64::MAX), 8);
+    }
+
+    #[test]
+    fn child_count_sizes_match_libhdf5() {
+        // A dense link name index: 512-byte nodes of 11-byte records, so 45 to a leaf.
+        let header = BTreeV2Header {
+            btree_type: 5,
+            node_size: 512,
+            record_size: 11,
+            depth: 0,
+            split_percent: 100,
+            merge_percent: 40,
+            root_node_address: 0,
+            num_records_in_root: 0,
+            total_records: 0,
+        };
+        assert_eq!(child_count_sizes(&header, 8, 1), (1, 0));
+        // 24 records and 25 leaves hold 1149 records.
+        assert_eq!(child_count_sizes(&header, 8, 2), (1, 2));
+        // 22 records and 23 of those subtrees hold 26449.
+        assert_eq!(child_count_sizes(&header, 8, 3), (1, 2));
+        // And 23 of those hold 608349.
+        assert_eq!(child_count_sizes(&header, 8, 4), (1, 3));
     }
 
     #[test]
@@ -1826,7 +1870,7 @@ mod tests {
             8,
             None,
             &[],
-            None,
+            ChunkQuery::default(),
             None,
             2,
             8, // heap_id_len

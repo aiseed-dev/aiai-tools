@@ -1,0 +1,503 @@
+From 0046ca8d00388b6b8481ba7cf657f186bde0613e Mon Sep 17 00:00:00 2001
+From: aiseed-dev
+Date: Wed, 16 Dec 2026 11:08:06 +0900
+Subject: [PATCH] hdf5-writer: filter chunks and datasets in parallel (rayon
+ feature); hdf5-reader: faster unshuffle
+
+---
+ Cargo.lock                         |   1 +
+ hdf5-reader/src/filters/shuffle.rs |  46 +++-
+ hdf5-writer/Cargo.toml             |   6 +
+ hdf5-writer/src/lib.rs             | 342 +++++++++++++++--------------
+ 4 files changed, 230 insertions(+), 165 deletions(-)
+
+diff --git a/Cargo.lock b/Cargo.lock
+index da7fbfb..6b240fe 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -453,6 +453,7 @@ dependencies = [
+  "flate2",
+  "hdf5-core",
+  "hdf5-reader",
++ "rayon",
+  "serde_json",
+  "tempfile",
+  "thiserror",
+diff --git a/hdf5-reader/src/filters/shuffle.rs b/hdf5-reader/src/filters/shuffle.rs
+index 07d18f2..190cfc9 100644
+--- a/hdf5-reader/src/filters/shuffle.rs
++++ b/hdf5-reader/src/filters/shuffle.rs
+@@ -16,19 +16,39 @@ pub fn unshuffle(data: &[u8], element_size: usize) -> Vec<u8> {
+         return data.to_vec();
+     }
+ 
++    let complete = n_elements * element_size;
+     let mut output = vec![0u8; data.len()];
+ 
+-    for byte_idx in 0..element_size {
+-        let src_start = byte_idx * n_elements;
+-        for elem in 0..n_elements {
+-            if src_start + elem < data.len() && elem * element_size + byte_idx < output.len() {
+-                output[elem * element_size + byte_idx] = data[src_start + elem];
++    // Walk whole byte planes with zip/chunks_exact instead of indexing with bounds checks:
++    // about twice as fast as the generic double loop. 2- and 4-byte elements get their own arms.
++    match element_size {
++        2 => {
++            let (b0, b1) = data[..complete].split_at(n_elements);
++            for ((o, &x0), &x1) in output[..complete].chunks_exact_mut(2).zip(b0).zip(b1) {
++                o[0] = x0;
++                o[1] = x1;
++            }
++        }
++        4 => {
++            let planes: Vec<&[u8]> = data[..complete].chunks_exact(n_elements).collect();
++            let (p0, p1, p2, p3) = (planes[0], planes[1], planes[2], planes[3]);
++            for (i, o) in output[..complete].chunks_exact_mut(4).enumerate() {
++                o[0] = p0[i];
++                o[1] = p1[i];
++                o[2] = p2[i];
++                o[3] = p3[i];
++            }
++        }
++        _ => {
++            for (byte_idx, plane) in data[..complete].chunks_exact(n_elements).enumerate() {
++                for (o, &x) in output[..complete].chunks_exact_mut(element_size).zip(plane) {
++                    o[byte_idx] = x;
++                }
+             }
+         }
+     }
+ 
+     // Copy any trailing bytes that don't form a complete element
+-    let complete = n_elements * element_size;
+     if complete < data.len() {
+         output[complete..].copy_from_slice(&data[complete..]);
+     }
+@@ -83,6 +103,20 @@ mod tests {
+         assert_eq!(unshuffled, original);
+     }
+ 
++    #[test]
++    fn roundtrip_sizes_and_tails() {
++        for es in [2usize, 3, 4, 8] {
++            for len in [es, es * 7, es * 7 + 1, es * 1000 + es - 1] {
++                let original: Vec<u8> = (0..len).map(|i| (i * 31 % 251) as u8).collect();
++                assert_eq!(
++                    unshuffle(&shuffle(&original, es), es),
++                    original,
++                    "es={es} len={len}"
++                );
++            }
++        }
++    }
++
+     #[test]
+     fn single_element() {
+         let data = vec![0x01, 0x02, 0x03, 0x04];
+diff --git a/hdf5-writer/Cargo.toml b/hdf5-writer/Cargo.toml
+index 21467ac..afb503c 100644
+--- a/hdf5-writer/Cargo.toml
++++ b/hdf5-writer/Cargo.toml
+@@ -19,6 +19,12 @@ workspace = true
+ flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+ hdf5-core = { version = "0.13.0", path = "../hdf5-core" }
+ thiserror = { workspace = true }
++rayon = { version = "1", optional = true }
++
++[features]
++default = ["rayon"]
++# Filter (compress) chunks and datasets on all cores
++rayon = ["dep:rayon"]
+ 
+ [dev-dependencies]
+ hdf5-reader = { version = "0.13.0", path = "../hdf5-reader" }
+diff --git a/hdf5-writer/src/lib.rs b/hdf5-writer/src/lib.rs
+index 60fc2b4..e27e8c4 100644
+--- a/hdf5-writer/src/lib.rs
++++ b/hdf5-writer/src/lib.rs
+@@ -25,6 +25,20 @@
+ //! variable-length), reference, variable-length, bitfield, opaque, compound,
+ //! enum, and array datatypes. Output is validated against libhdf5.
+ 
++#[cfg(feature = "rayon")]
++use rayon::prelude::*;
++
++/// `par_iter()` with the `rayon` feature, `iter()` without it.
++macro_rules! maybe_par_iter {
++    ($items:expr) => {{
++        #[cfg(feature = "rayon")]
++        let iter = $items.par_iter();
++        #[cfg(not(feature = "rayon"))]
++        let iter = $items.iter();
++        iter
++    }};
++}
++
+ use flate2::{write::ZlibEncoder, Compression};
+ use std::io::{Seek, SeekFrom, Write};
+ 
+@@ -1543,135 +1557,137 @@ fn prepare_datasets(
+     options: WriteOptions,
+ ) -> Result<Vec<PreparedDataset<'_>>> {
+     plan.validate()?;
+-    let mut prepared = Vec::with_capacity(plan.datasets.len());
+-    for dataset in &plan.datasets {
+-        let element_size = datatype_element_size(&dataset.datatype)?;
+-        let filters = validate_writer_filters(dataset, element_size)?;
+-        if let Some(datatype_order) = datatype_numeric_order(&dataset.datatype) {
+-            if datatype_order != options.byte_order {
+-                return Err(Error::InvalidDefinition(format!(
++    // Prepare (and so filter/compress) the datasets in parallel when the `rayon` feature is on.
++    // `collect` keeps the order of `plan.datasets`.
++    maybe_par_iter!(plan.datasets)
++        .map(|dataset| -> Result<PreparedDataset<'_>> {
++            let element_size = datatype_element_size(&dataset.datatype)?;
++            let filters = validate_writer_filters(dataset, element_size)?;
++            if let Some(datatype_order) = datatype_numeric_order(&dataset.datatype) {
++                if datatype_order != options.byte_order {
++                    return Err(Error::InvalidDefinition(format!(
+                     "dataset '{}' datatype byte order {:?} does not match writer byte order {:?}",
+                     dataset.name, datatype_order, options.byte_order
+                 )));
++                }
+             }
+-        }
+-        let expected = expected_data_len(&dataset.shape, element_size)?;
+-        let (storage_data, chunk_index) = if let Some(values) = &dataset.vlen_string_values {
+-            if dataset.fill_value.is_some() {
+-                return Err(Error::InvalidDefinition(format!(
+-                    "dataset '{}' cannot combine variable-length strings with a fill value",
+-                    dataset.name
+-                )));
+-            }
+-            if matches!(dataset.layout, PlannedLayout::Compact) {
+-                return Err(Error::UnsupportedFeature(format!(
+-                    "compact variable-length string HDF5 datasets are not emitted yet: '{}'",
+-                    dataset.name
+-                )));
+-            }
+-            let refs = vlen_string_heap_references(&dataset.name, values, None)?;
+-            let raw_data = encode_vlen_heap_references(&refs, HeapLayout::PLACEHOLDER);
+-            if raw_data.len() != expected {
+-                return Err(Error::InvalidDefinition(format!(
+-                    "dataset '{}' expects {expected} vlen reference bytes, got {}",
+-                    dataset.name,
+-                    raw_data.len()
+-                )));
+-            }
+-            prepare_raw_dataset_storage(
+-                &raw_data,
+-                &dataset.shape,
+-                &dataset.layout,
+-                &filters,
+-                element_size,
+-            )?
+-        } else if let Some(values) = &dataset.vlen_sequence_values {
+-            if dataset.fill_value.is_some() {
+-                return Err(Error::InvalidDefinition(format!(
+-                    "dataset '{}' cannot combine variable-length sequences with a fill value",
+-                    dataset.name
+-                )));
+-            }
+-            if matches!(dataset.layout, PlannedLayout::Compact) {
+-                return Err(Error::UnsupportedFeature(format!(
+-                    "compact variable-length sequence HDF5 datasets are not emitted yet: '{}'",
+-                    dataset.name
+-                )));
+-            }
+-            let Datatype::VarLen {
+-                base,
+-                kind: VarLenKind::Sequence,
+-                ..
+-            } = &dataset.datatype
+-            else {
++            let expected = expected_data_len(&dataset.shape, element_size)?;
++            let (storage_data, chunk_index) = if let Some(values) = &dataset.vlen_string_values {
++                if dataset.fill_value.is_some() {
++                    return Err(Error::InvalidDefinition(format!(
++                        "dataset '{}' cannot combine variable-length strings with a fill value",
++                        dataset.name
++                    )));
++                }
++                if matches!(dataset.layout, PlannedLayout::Compact) {
++                    return Err(Error::UnsupportedFeature(format!(
++                        "compact variable-length string HDF5 datasets are not emitted yet: '{}'",
++                        dataset.name
++                    )));
++                }
++                let refs = vlen_string_heap_references(&dataset.name, values, None)?;
++                let raw_data = encode_vlen_heap_references(&refs, HeapLayout::PLACEHOLDER);
++                if raw_data.len() != expected {
++                    return Err(Error::InvalidDefinition(format!(
++                        "dataset '{}' expects {expected} vlen reference bytes, got {}",
++                        dataset.name,
++                        raw_data.len()
++                    )));
++                }
++                prepare_raw_dataset_storage(
++                    &raw_data,
++                    &dataset.shape,
++                    &dataset.layout,
++                    &filters,
++                    element_size,
++                )?
++            } else if let Some(values) = &dataset.vlen_sequence_values {
++                if dataset.fill_value.is_some() {
++                    return Err(Error::InvalidDefinition(format!(
++                        "dataset '{}' cannot combine variable-length sequences with a fill value",
++                        dataset.name
++                    )));
++                }
++                if matches!(dataset.layout, PlannedLayout::Compact) {
++                    return Err(Error::UnsupportedFeature(format!(
++                        "compact variable-length sequence HDF5 datasets are not emitted yet: '{}'",
++                        dataset.name
++                    )));
++                }
++                let Datatype::VarLen {
++                    base,
++                    kind: VarLenKind::Sequence,
++                    ..
++                } = &dataset.datatype
++                else {
++                    return Err(Error::InvalidDefinition(format!(
++                        "dataset '{}' vlen sequence values require a sequence datatype",
++                        dataset.name
++                    )));
++                };
++                validate_vlen_sequence_base(base)?;
++                let base_size = datatype_element_size(base)?;
++                let refs = vlen_sequence_heap_references(&dataset.name, values, base_size, None)?;
++                let raw_data = encode_vlen_heap_references(&refs, HeapLayout::PLACEHOLDER);
++                if raw_data.len() != expected {
++                    return Err(Error::InvalidDefinition(format!(
++                        "dataset '{}' expects {expected} vlen reference bytes, got {}",
++                        dataset.name,
++                        raw_data.len()
++                    )));
++                }
++                prepare_raw_dataset_storage(
++                    &raw_data,
++                    &dataset.shape,
++                    &dataset.layout,
++                    &filters,
++                    element_size,
++                )?
++            } else if let Some(raw_data) = dataset.raw_data.as_deref() {
++                if raw_data.len() != expected {
++                    return Err(Error::InvalidDefinition(format!(
++                        "dataset '{}' expects {expected} data bytes, got {}",
++                        dataset.name,
++                        raw_data.len()
++                    )));
++                }
++                prepare_raw_dataset_storage(
++                    raw_data,
++                    &dataset.shape,
++                    &dataset.layout,
++                    &filters,
++                    element_size,
++                )?
++            } else if dataset.fill_value.is_some() {
++                if matches!(dataset.layout, PlannedLayout::Compact) {
++                    return Err(Error::UnsupportedFeature(format!(
++                        "compact HDF5 datasets are not emitted yet: '{}'",
++                        dataset.name
++                    )));
++                }
++                (Vec::new(), None)
++            } else {
+                 return Err(Error::InvalidDefinition(format!(
+-                    "dataset '{}' vlen sequence values require a sequence datatype",
++                    "dataset '{}' has no raw data for binary emission",
+                     dataset.name
+                 )));
+             };
+-            validate_vlen_sequence_base(base)?;
+-            let base_size = datatype_element_size(base)?;
+-            let refs = vlen_sequence_heap_references(&dataset.name, values, base_size, None)?;
+-            let raw_data = encode_vlen_heap_references(&refs, HeapLayout::PLACEHOLDER);
+-            if raw_data.len() != expected {
+-                return Err(Error::InvalidDefinition(format!(
+-                    "dataset '{}' expects {expected} vlen reference bytes, got {}",
+-                    dataset.name,
+-                    raw_data.len()
+-                )));
+-            }
+-            prepare_raw_dataset_storage(
+-                &raw_data,
+-                &dataset.shape,
+-                &dataset.layout,
+-                &filters,
+-                element_size,
+-            )?
+-        } else if let Some(raw_data) = dataset.raw_data.as_deref() {
+-            if raw_data.len() != expected {
+-                return Err(Error::InvalidDefinition(format!(
+-                    "dataset '{}' expects {expected} data bytes, got {}",
+-                    dataset.name,
+-                    raw_data.len()
+-                )));
+-            }
+-            prepare_raw_dataset_storage(
+-                raw_data,
+-                &dataset.shape,
+-                &dataset.layout,
+-                &filters,
+-                element_size,
+-            )?
+-        } else if dataset.fill_value.is_some() {
+-            if matches!(dataset.layout, PlannedLayout::Compact) {
+-                return Err(Error::UnsupportedFeature(format!(
+-                    "compact HDF5 datasets are not emitted yet: '{}'",
++            let data_size = u64::try_from(storage_data.len()).map_err(|_| {
++                Error::InvalidDefinition(format!(
++                    "dataset '{}' storage byte length exceeds u64 capacity",
+                     dataset.name
+-                )));
+-            }
+-            (Vec::new(), None)
+-        } else {
+-            return Err(Error::InvalidDefinition(format!(
+-                "dataset '{}' has no raw data for binary emission",
+-                dataset.name
+-            )));
+-        };
+-        let data_size = u64::try_from(storage_data.len()).map_err(|_| {
+-            Error::InvalidDefinition(format!(
+-                "dataset '{}' storage byte length exceeds u64 capacity",
+-                dataset.name
+-            ))
+-        })?;
++                ))
++            })?;
+ 
+-        prepared.push(PreparedDataset {
+-            dataset,
+-            filters,
+-            raw_data: storage_data,
+-            data_size,
+-            chunk_index,
+-        });
+-    }
+-    Ok(prepared)
++            Ok(PreparedDataset {
++                dataset,
++                filters,
++                raw_data: storage_data,
++                data_size,
++                chunk_index,
++            })
++        })
++        .collect()
+ }
+ 
+ fn prepare_raw_dataset_storage(
+@@ -3597,45 +3613,55 @@ fn filtered_chunk_storage_data(
+ 
+     let dataset_strides = row_major_strides(shape, "dataset stride")?;
+     let chunk_strides = row_major_strides(chunk_shape, "chunk stride")?;
++    // Gather and filter the chunks in parallel when the `rayon` feature is on; the stored order
++    // stays row-major because `collect` keeps the order of `all_indices`.
++    let mut all_indices = Vec::with_capacity(checked_usize(total_chunks, "chunk count")?);
+     let mut chunk_indices = vec![0u64; shape.len()];
+-    let mut storage = Vec::new();
+-    let mut entries = Vec::with_capacity(checked_usize(total_chunks, "chunk count")?);
+-
+     for _ in 0..total_chunks {
+-        let mut starts = Vec::with_capacity(shape.len());
+-        let mut counts = Vec::with_capacity(shape.len());
+-        for ((&chunk_index, &chunk_dim), &dim) in chunk_indices.iter().zip(chunk_shape).zip(shape) {
+-            let start = checked_mul_u64(chunk_index, chunk_dim, "chunk start")?;
+-            starts.push(start);
+-            counts.push((dim - start).min(chunk_dim));
+-        }
+-        let src_start =
+-            starts
+-                .iter()
+-                .zip(&dataset_strides)
+-                .try_fold(0u64, |acc, (&start, &stride)| {
+-                    checked_add_u64(
+-                        acc,
+-                        checked_mul_u64(start, stride, "chunk source element offset")?,
+-                        "chunk source element offset",
+-                    )
+-                })?;
+-
+-        let mut chunk = vec![0u8; chunk_bytes];
+-        copy_chunk_rows(
+-            raw_data,
+-            &mut chunk,
+-            element_size,
+-            &dataset_strides,
+-            &chunk_strides,
+-            &counts,
+-            0,
+-            src_start,
+-            0,
+-            0,
+-        )?;
+-
+-        let encoded = apply_write_filters(&chunk, filters, element_size)?;
++        all_indices.push(chunk_indices.clone());
++        increment_row_major_index(&mut chunk_indices, &chunks_per_dim);
++    }
++    let encoded_chunks: Vec<Vec<u8>> = maybe_par_iter!(all_indices)
++        .map(|chunk_indices| -> Result<Vec<u8>> {
++            let mut starts = Vec::with_capacity(shape.len());
++            let mut counts = Vec::with_capacity(shape.len());
++            for ((&chunk_index, &chunk_dim), &dim) in
++                chunk_indices.iter().zip(chunk_shape).zip(shape)
++            {
++                let start = checked_mul_u64(chunk_index, chunk_dim, "chunk start")?;
++                starts.push(start);
++                counts.push((dim - start).min(chunk_dim));
++            }
++            let src_start =
++                starts
++                    .iter()
++                    .zip(&dataset_strides)
++                    .try_fold(0u64, |acc, (&start, &stride)| {
++                        checked_add_u64(
++                            acc,
++                            checked_mul_u64(start, stride, "chunk source element offset")?,
++                            "chunk source element offset",
++                        )
++                    })?;
++            let mut chunk = vec![0u8; chunk_bytes];
++            copy_chunk_rows(
++                raw_data,
++                &mut chunk,
++                element_size,
++                &dataset_strides,
++                &chunk_strides,
++                &counts,
++                0,
++                src_start,
++                0,
++                0,
++            )?;
++            apply_write_filters(&chunk, filters, element_size)
++        })
++        .collect::<Result<_>>()?;
++    let mut storage = Vec::with_capacity(encoded_chunks.iter().map(Vec::len).sum());
++    let mut entries = Vec::with_capacity(encoded_chunks.len());
++    for (encoded, chunk_indices) in encoded_chunks.into_iter().zip(all_indices) {
+         let relative_address = u64::try_from(storage.len()).map_err(|_| {
+             Error::InvalidDefinition("filtered chunk storage exceeds u64 capacity".into())
+         })?;
+@@ -3649,10 +3675,8 @@ fn filtered_chunk_storage_data(
+             relative_address,
+             size,
+             filter_mask: 0,
+-            scaled_offsets: chunk_indices.clone(),
++            scaled_offsets: chunk_indices,
+         });
+-
+-        increment_row_major_index(&mut chunk_indices, &chunks_per_dim);
+     }
+ 
+     Ok((
+-- 
+2.47.3
+

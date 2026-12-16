@@ -1,7 +1,7 @@
 use crate::error::{Error, Result};
 use crate::filters::FilterRegistry;
 use crate::fractal_heap::FractalHeap;
-use crate::global_heap::GlobalHeapCollection;
+use crate::global_heap::{GlobalHeapCollection, GlobalHeapObject};
 use crate::io::Cursor;
 use crate::messages::attribute::AttributeMessage;
 use crate::messages::attribute_info::AttributeInfoMessage;
@@ -10,7 +10,7 @@ use crate::messages::datatype::{Datatype, StringEncoding, StringPadding, StringS
 use crate::messages::HdfMessage;
 use crate::object_header::ObjectHeader;
 use crate::storage::Storage;
-use crate::{btree_v2, messages};
+use crate::{btree_v2, messages, FileContext};
 
 fn checked_usize(value: u64, context: &str) -> Result<usize> {
     usize::try_from(value).map_err(|_| {
@@ -96,10 +96,27 @@ impl Attribute {
         T::from_bytes(&self.raw_data, &self.datatype)
     }
 
+    /// Refuse a declared element count the stored payload cannot hold.
+    fn check_payload(&self, n: usize, elem_size: usize) -> Result<()> {
+        let needed = n.checked_mul(elem_size);
+        if n > 0 && (elem_size == 0 || needed.is_none_or(|bytes| bytes > self.raw_data.len())) {
+            return Err(Error::InvalidData(format!(
+                "attribute '{}' declares {n} elements of {elem_size} bytes but holds {} bytes",
+                self.name,
+                self.raw_data.len()
+            )));
+        }
+        Ok(())
+    }
+
     /// Read the attribute as a 1-D vector of the given type.
     pub fn read_1d<T: crate::datatype_api::H5Type>(&self) -> Result<Vec<T>> {
         let elem_size = T::element_size(&self.datatype);
         let n = checked_usize(self.num_elements()?, "attribute element count")?;
+        // The dataspace and datatype come from the file: a zero-size datatype
+        // lets the element count reach 2^62 with no data. Size the result
+        // from bytes actually present, never from the declared count alone.
+        self.check_payload(n, elem_size)?;
         let mut result = Vec::with_capacity(n);
         for i in 0..n {
             let start = i * elem_size;
@@ -252,7 +269,8 @@ impl Attribute {
             } => {
                 let ref_size = 4 + offset_size as usize + 4;
                 let n = checked_usize(self.num_elements()?, "attribute string element count")?;
-                let mut result = Vec::with_capacity(n);
+                // Elements past the payload are not read, so never reserve them.
+                let mut result = Vec::with_capacity(n.min(self.raw_data.len() / ref_size));
                 for i in 0..n {
                     let offset = i * ref_size;
                     if offset + ref_size > self.raw_data.len() {
@@ -293,7 +311,15 @@ impl Attribute {
             } => {
                 let len = *len as usize;
                 let n = checked_usize(self.num_elements()?, "attribute string element count")?;
-                let mut result = Vec::with_capacity(n);
+                if len == 0 && n > 0 {
+                    return Err(Error::InvalidData(format!(
+                        "fixed-length string attribute '{}' has zero width",
+                        self.name
+                    )));
+                }
+                // Elements past the payload are not read, so never reserve them.
+                let mut result =
+                    Vec::with_capacity(n.min(self.raw_data.len().div_ceil(len.max(1))));
                 for i in 0..n {
                     let start = i * len;
                     let end = (start + len).min(self.raw_data.len());
@@ -359,6 +385,84 @@ impl Attribute {
             }),
         }
     }
+}
+
+/// An attribute message together with the exact bytes of its datatype.
+///
+/// The value is kept as stored: nothing is decoded, and variable-length
+/// values stay global heap references. [`RawAttribute::raw_datatype`] is the
+/// datatype encoding before parsing normalizes it (padding and reserved
+/// bits, compound member layout).
+#[derive(Debug, Clone)]
+pub struct RawAttribute {
+    message: AttributeMessage,
+    raw_datatype: Vec<u8>,
+}
+
+impl RawAttribute {
+    /// The parsed attribute message.
+    pub fn message(&self) -> &AttributeMessage {
+        &self.message
+    }
+
+    /// The attribute's name.
+    pub fn name(&self) -> &str {
+        &self.message.name
+    }
+
+    /// The exact bytes of the attribute's datatype, as stored.
+    pub fn raw_datatype(&self) -> &[u8] {
+        &self.raw_datatype
+    }
+
+    /// The parsed message and the datatype bytes.
+    pub fn into_parts(self) -> (AttributeMessage, Vec<u8>) {
+        (self.message, self.raw_datatype)
+    }
+}
+
+fn datatype_matches(raw: &[u8], datatype: &Datatype) -> bool {
+    messages::datatype::parse(&mut Cursor::new(raw), raw.len())
+        .is_ok_and(|parsed| parsed.datatype == *datatype)
+}
+
+/// The attributes of the object whose header is at `address`, each with the
+/// exact bytes of its datatype. The header is parsed again inside a capture.
+pub(crate) fn collect_raw_attributes(
+    context: &crate::FileContext,
+    address: u64,
+) -> Result<Vec<RawAttribute>> {
+    let (header, captured) = context.parse_header_capturing(address)?;
+    let mut raw = captured.attributes;
+    let capture = messages::RawCapture::start();
+    let attributes = collect_attribute_messages_storage(
+        &header,
+        context.storage.as_ref(),
+        context.superblock.offset_size,
+        context.superblock.length_size,
+        Some(context.filter_registry.as_ref()),
+    )?;
+    raw.extend(capture.finish().attributes);
+
+    let mut used = vec![false; raw.len()];
+    let mut result = Vec::with_capacity(attributes.len());
+    for message in attributes {
+        let found = raw.iter().enumerate().position(|(i, (name, bytes))| {
+            !used[i] && *name == message.name && datatype_matches(bytes, &message.datatype)
+        });
+        let Some(i) = found else {
+            return Err(Error::InvalidData(format!(
+                "datatype bytes of attribute '{}' not found",
+                message.name
+            )));
+        };
+        used[i] = true;
+        result.push(RawAttribute {
+            raw_datatype: std::mem::take(&mut raw[i].1),
+            message,
+        });
+    }
+    Ok(result)
 }
 
 pub(crate) fn collect_attribute_messages_storage(
@@ -534,39 +638,49 @@ pub(crate) fn read_one_vlen_string(
 pub(crate) fn read_one_vlen_string_storage(
     raw_data: &[u8],
     offset: usize,
-    storage: &dyn Storage,
-    offset_size: u8,
-    length_size: u8,
+    context: &FileContext,
     padding: StringPadding,
     encoding: StringEncoding,
 ) -> Result<String> {
+    let offset_size = context.superblock.offset_size;
     let mut cursor = Cursor::new(&raw_data[offset..]);
     let _seq_len = cursor.read_u32_le()?;
     let heap_addr = cursor.read_offset(offset_size)?;
-    let obj_index = cursor.read_u32_le()?;
+    let obj_index = cursor.read_u32_le()? as u16;
 
     if Cursor::is_undefined_offset(heap_addr, offset_size) || obj_index == 0 {
         return Ok(String::new());
     }
 
-    let collection =
-        GlobalHeapCollection::parse_at_storage(storage, heap_addr, offset_size, length_size)?;
-    match collection.get_object(obj_index as u16) {
-        Some(obj) => decode_string(&obj.data, padding, encoding),
-        None => Ok(String::new()),
-    }
+    let collection = context.global_heap(heap_addr)?;
+    decode_string(
+        &heap_object(&collection, heap_addr, obj_index)?.data,
+        padding,
+        encoding,
+    )
+}
+
+fn heap_object(
+    collection: &GlobalHeapCollection,
+    heap_addr: u64,
+    obj_index: u16,
+) -> Result<&GlobalHeapObject> {
+    collection.get_object(obj_index).ok_or_else(|| {
+        Error::InvalidData(format!(
+            "variable-length data references missing object {obj_index} of the global heap \
+             collection at {heap_addr:#x}"
+        ))
+    })
 }
 
 pub(crate) fn decoded_vlen_strings_storage(
     datatype: &Datatype,
     raw_data: &[u8],
-    storage: &dyn Storage,
-    offset_size: u8,
-    length_size: u8,
+    context: &FileContext,
     element_count: u64,
 ) -> Option<Vec<String>> {
     let (padding, encoding) = vlen_string_format(datatype)?;
-    let ref_size = 4 + offset_size as usize + 4;
+    let ref_size = 4 + context.superblock.offset_size as usize + 4;
     let n = checked_usize(element_count, "attribute string element count").ok()?;
     if raw_data.len() < n.checked_mul(ref_size)? {
         return None;
@@ -574,16 +688,8 @@ pub(crate) fn decoded_vlen_strings_storage(
     let mut result = Vec::with_capacity(n);
     for i in 0..n {
         result.push(
-            read_one_vlen_string_storage(
-                raw_data,
-                i * ref_size,
-                storage,
-                offset_size,
-                length_size,
-                padding,
-                encoding,
-            )
-            .ok()?,
+            read_one_vlen_string_storage(raw_data, i * ref_size, context, padding, encoding)
+                .ok()?,
         );
     }
     Some(result)
@@ -665,7 +771,7 @@ pub(crate) fn decode_string(
 }
 
 fn is_byte_vlen(base: &Datatype) -> bool {
-    matches!(base, Datatype::FixedPoint { size: 1, .. })
+    base.is_vlen_string_base()
 }
 
 pub(crate) fn decode_varlen_byte_string(bytes: &[u8]) -> Result<String> {
@@ -702,28 +808,21 @@ pub(crate) fn resolve_vlen_bytes(
 
 pub(crate) fn resolve_vlen_bytes_storage(
     raw_data: &[u8],
-    storage: &dyn Storage,
-    offset_size: u8,
-    length_size: u8,
-) -> Option<Vec<u8>> {
-    if raw_data.len() < 4 + offset_size as usize + 4 {
-        return None;
-    }
-
+    context: &FileContext,
+) -> Result<Vec<u8>> {
+    let offset_size = context.superblock.offset_size;
     let mut cursor = Cursor::new(raw_data);
-    let seq_len = cursor.read_u32_le().ok()? as usize;
-    let heap_addr = cursor.read_offset(offset_size).ok()?;
-    let obj_index = cursor.read_u32_le().ok()? as u16;
+    let seq_len = cursor.read_u32_le()? as usize;
+    let heap_addr = cursor.read_offset(offset_size)?;
+    let obj_index = cursor.read_u32_le()? as u16;
 
     if Cursor::is_undefined_offset(heap_addr, offset_size) || obj_index == 0 {
-        return Some(Vec::new());
+        return Ok(Vec::new());
     }
 
-    let collection =
-        GlobalHeapCollection::parse_at_storage(storage, heap_addr, offset_size, length_size)
-            .ok()?;
-    let object = collection.get_object(obj_index)?;
-    Some(object.data[..object.data.len().min(seq_len)].to_vec())
+    let collection = context.global_heap(heap_addr)?;
+    let object = heap_object(&collection, heap_addr, obj_index)?;
+    Ok(object.data[..object.data.len().min(seq_len)].to_vec())
 }
 
 #[cfg(test)]
@@ -732,6 +831,36 @@ mod tests {
     use crate::error::ByteOrder;
     use crate::storage::BytesStorage;
     use std::f64::consts::PI;
+
+    #[test]
+    fn element_counts_beyond_the_payload_are_refused() {
+        // 2^40 declared elements, 16 bytes stored: refused before reserving
+        // space for the declared count.
+        let attr = Attribute {
+            name: "huge".to_string(),
+            datatype: Datatype::FloatingPoint {
+                size: 8,
+                byte_order: ByteOrder::LittleEndian,
+            },
+            shape: vec![1 << 40],
+            raw_data: vec![0; 16],
+            decoded_strings: None,
+        };
+        assert!(matches!(attr.read_1d::<f64>(), Err(Error::InvalidData(_))));
+
+        let attr = Attribute {
+            name: "zero_width".to_string(),
+            datatype: Datatype::String {
+                size: StringSize::Fixed(0),
+                encoding: StringEncoding::Ascii,
+                padding: StringPadding::NullPad,
+            },
+            shape: vec![1 << 40],
+            raw_data: Vec::new(),
+            decoded_strings: None,
+        };
+        assert!(matches!(attr.read_strings(), Err(Error::InvalidData(_))));
+    }
 
     #[test]
     fn scalar_f64_attribute() {

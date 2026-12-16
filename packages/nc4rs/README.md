@@ -5,7 +5,7 @@ NetCDF-4 と classic のファイルを、C を使わずに読み書きする Py
 自動の処理)と、xarray からの読み込み(`engine="nc4rs"`)と書き出し(`nc4rs.to_netcdf`)ができます。
 
 中身は [netcdf-rust](https://github.com/roteiro-gis/netcdf-rust)(Rust の NetCDF と HDF5、
-MIT OR Apache-2.0、0.9.1)を PyO3 でつないだ物です(上流の最新は 0.13.0。2026-12-12 に確かめました)。libnetcdf も libhdf5 も要りません。チャンクの
+MIT OR Apache-2.0、0.13.0)を PyO3 でつないだ物です(上流の最新が 0.13.0 であることを 2026-12-17 に確かめました)。libnetcdf も libhdf5 も要りません。チャンクの
 圧縮と展開は並列で、圧縮は速い deflate(zlib-rs)です。
 
 ```python
@@ -47,7 +47,8 @@ Rust だけで測ると、書きは 6.6〜10.9 倍、読みは 5.5〜6.7 倍で�
 
 - 圧縮は zlib(deflate)だけです。zstd と szip はまだありません
 - あるファイルへの追記(`"a"`)はできません。ファイルはメモリーの中で作り、閉じたときに書きます
-- グループ、ユーザー定義の型(compound、enum、vlen)は読み書きできません
+- グループ、ユーザー定義の型(compound、enum、vlen)は読み書きできません。そういう型の属性があるファイルは、
+  その属性を飛ばして読みます
 - 書いている途中のファイルは読めません
 
 値には関わらない、libnetcdf との違いもあります。

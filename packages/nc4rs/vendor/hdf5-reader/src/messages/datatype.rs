@@ -38,9 +38,12 @@ pub fn parse(cursor: &mut Cursor<'_>, msg_size: usize) -> Result<DatatypeMessage
     let (dt, size) = parse_datatype_description(cursor)?;
 
     let consumed = (cursor.position() - start) as usize;
-    if consumed < msg_size {
-        cursor.skip(msg_size - consumed)?;
+    if consumed > msg_size {
+        return Err(Error::InvalidData(format!(
+            "datatype description of {consumed} bytes exceeds its {msg_size}-byte message"
+        )));
     }
+    cursor.skip(msg_size - consumed)?;
 
     Ok(DatatypeMessage { datatype: dt, size })
 }
@@ -81,13 +84,33 @@ fn parse_datatype_description_at_depth(
         5 => parse_opaque(cursor, class_flags, size)?,
         6 => parse_compound(cursor, class_flags, size, version, depth)?,
         7 => parse_reference(class_flags, size)?,
-        8 => parse_enum(cursor, class_flags, size, depth)?,
+        8 => parse_enum(cursor, class_flags, size, version, depth)?,
         9 => parse_varlen(cursor, class_flags, size, depth)?,
         10 => parse_array(cursor, size, version, depth)?,
         c => return Err(Error::UnsupportedDatatypeClass(c)),
     };
 
     Ok((dt, size))
+}
+
+/// Reject a zero element size. libhdf5 refuses to create these classes with
+/// size 0, and a zero-width element makes every byte-length check of a read
+/// vacuous (any number of elements times 0 bytes is 0 bytes).
+fn nonzero_size(class: &str, size: u32) -> Result<u32> {
+    if size == 0 {
+        return Err(Error::InvalidData(format!("{class} datatype has size 0")));
+    }
+    Ok(size)
+}
+
+/// A nonzero element size that fits the `u8` size of the numeric datatypes,
+/// instead of truncating it (256 would become 0, 264 would become 8).
+fn small_size(class: &str, size: u32) -> Result<u8> {
+    u8::try_from(nonzero_size(class, size)?).map_err(|_| {
+        Error::UnsupportedEncoding(format!(
+            "{class} datatype of {size} bytes; at most 255 bytes are supported"
+        ))
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -109,7 +132,7 @@ fn parse_fixed_point(cursor: &mut Cursor<'_>, flags: u32, size: u32) -> Result<D
     let _bit_precision = cursor.read_u16_le()?;
 
     Ok(Datatype::FixedPoint {
-        size: size as u8,
+        size: small_size("fixed-point", size)?,
         signed,
         byte_order,
     })
@@ -144,7 +167,7 @@ fn parse_floating_point(cursor: &mut Cursor<'_>, flags: u32, size: u32) -> Resul
     let _exp_bias = cursor.read_u32_le()?;
 
     Ok(Datatype::FloatingPoint {
-        size: size as u8,
+        size: small_size("floating-point", size)?,
         byte_order,
     })
 }
@@ -157,7 +180,7 @@ fn parse_time(cursor: &mut Cursor<'_>, size: u32) -> Result<Datatype> {
     // Properties: bit precision (u16)
     let _bit_precision = cursor.read_u16_le()?;
     Ok(Datatype::Opaque {
-        size,
+        size: nonzero_size("time", size)?,
         tag: "HDF5_TIME".to_string(),
     })
 }
@@ -206,7 +229,7 @@ fn parse_bitfield(cursor: &mut Cursor<'_>, flags: u32, size: u32) -> Result<Data
     let _bit_precision = cursor.read_u16_le()?;
 
     Ok(Datatype::Bitfield {
-        size: size as u8,
+        size: small_size("bitfield", size)?,
         byte_order,
     })
 }
@@ -216,6 +239,7 @@ fn parse_bitfield(cursor: &mut Cursor<'_>, flags: u32, size: u32) -> Result<Data
 // ---------------------------------------------------------------------------
 
 fn parse_opaque(cursor: &mut Cursor<'_>, flags: u32, size: u32) -> Result<Datatype> {
+    let size = nonzero_size("opaque", size)?;
     // The class flags encode the length of the tag (in the lower bits).
     let tag_len = (flags & 0xFF) as usize;
 
@@ -248,6 +272,7 @@ fn parse_compound(
     version: u8,
     depth: usize,
 ) -> Result<Datatype> {
+    let size = nonzero_size("compound", size)?;
     // Lower 16 bits of class flags = number of members
     let n_members = (flags & 0xFFFF) as usize;
     let byte_offset_size = compound_member_offset_size(size);
@@ -255,14 +280,17 @@ fn parse_compound(
     let mut fields = Vec::with_capacity(n_members);
 
     for _ in 0..n_members {
+        let name_start = cursor.position();
         let name = cursor.read_null_terminated_string()?;
 
         if version < 3 {
-            // V1/V2: name is padded to 8-byte boundary (relative to start of name)
-            // The null terminator is included in the count. We already read
-            // through the null terminator via read_null_terminated_string.
-            // Pad the position to 8-byte alignment.
-            cursor.align(8)?;
+            // V1/V2: the name, null terminator included, is padded to a multiple of
+            // eight bytes counted from the start of the name, not from the start of the
+            // buffer. A member whose datatype description is not a multiple of eight
+            // bytes long (a fixed-length string's is 8, a float's 20) leaves the next
+            // name off the buffer's 8-byte grid.
+            let used = (cursor.position() - name_start) as usize;
+            cursor.skip(used.next_multiple_of(8) - used)?;
         }
 
         let byte_offset = if version == 1 {
@@ -322,7 +350,7 @@ fn parse_reference(flags: u32, size: u32) -> Result<Datatype> {
 
     Ok(Datatype::Reference {
         ref_type,
-        size: size as u8,
+        size: small_size("reference", size)?,
     })
 }
 
@@ -330,7 +358,13 @@ fn parse_reference(flags: u32, size: u32) -> Result<Datatype> {
 // Class 8: Enum
 // ---------------------------------------------------------------------------
 
-fn parse_enum(cursor: &mut Cursor<'_>, flags: u32, size: u32, depth: usize) -> Result<Datatype> {
+fn parse_enum(
+    cursor: &mut Cursor<'_>,
+    flags: u32,
+    size: u32,
+    version: u8,
+    depth: usize,
+) -> Result<Datatype> {
     let n_members = (flags & 0xFFFF) as usize;
 
     // Base type
@@ -339,7 +373,15 @@ fn parse_enum(cursor: &mut Cursor<'_>, flags: u32, size: u32, depth: usize) -> R
     // Member names (null-terminated)
     let mut names = Vec::with_capacity(n_members);
     for _ in 0..n_members {
+        let name_start = cursor.position();
         names.push(cursor.read_null_terminated_string()?);
+        if version < 3 {
+            // V1/V2 names include padding to a multiple of eight bytes,
+            // relative to each name's start and including the null terminator.
+            // V3 names have no padding.
+            let used = (cursor.position() - name_start) as usize;
+            cursor.skip(used.next_multiple_of(8) - used)?;
+        }
     }
 
     // Member values (each is `size` bytes, matching the base type size)
@@ -414,7 +456,15 @@ fn parse_array(cursor: &mut Cursor<'_>, _size: u32, version: u8, depth: usize) -
 
     let mut dims = Vec::with_capacity(rank);
     for _ in 0..rank {
-        dims.push(cursor.read_u32_le()? as u64);
+        let dim = cursor.read_u32_le()?;
+        if dim == 0 {
+            // libhdf5 rejects zero-sized array dimensions; the element would
+            // be zero bytes wide.
+            return Err(Error::InvalidData(
+                "array datatype has a zero-sized dimension".into(),
+            ));
+        }
+        dims.push(u64::from(dim));
     }
 
     if version < 3 {
@@ -758,6 +808,72 @@ mod tests {
         }
     }
 
+    /// A version 1 compound member: its name padded to a multiple of eight bytes, the
+    /// byte offset, then dimensionality, reserved, permutation, reserved and four
+    /// dimension sizes, then the member's own datatype description.
+    fn compound_v1_member(data: &mut Vec<u8>, name: &str, offset: u32, member: &[u8]) {
+        let mut padded = name.as_bytes().to_vec();
+        padded.push(0);
+        padded.resize(padded.len().next_multiple_of(8), 0);
+        data.extend_from_slice(&padded);
+        data.extend_from_slice(&offset.to_le_bytes());
+        data.extend_from_slice(&[0u8; 28]);
+        data.extend_from_slice(member);
+    }
+
+    #[test]
+    fn parse_compound_v1_pads_names_relative_to_their_start() {
+        // A float description is 20 bytes and a fixed string's is 8, so after the first
+        // two members the third name starts four bytes off the buffer's 8-byte grid
+        // (as in HEC-RAS attribute tables). Its padding must still be counted from the
+        // start of the name.
+        let mut float = Vec::new();
+        float.extend_from_slice(&class_word(1, 1, 0x20).to_le_bytes());
+        float.extend_from_slice(&4u32.to_le_bytes());
+        float.extend_from_slice(&0u16.to_le_bytes());
+        float.extend_from_slice(&32u16.to_le_bytes());
+        float.extend_from_slice(&[23, 8, 0, 23]);
+        float.extend_from_slice(&127u32.to_le_bytes());
+        let mut string = Vec::new();
+        string.extend_from_slice(&class_word(3, 1, 0x00).to_le_bytes());
+        string.extend_from_slice(&16u32.to_le_bytes());
+        let mut int = Vec::new();
+        int.extend_from_slice(&class_word(0, 1, 0x08).to_le_bytes());
+        int.extend_from_slice(&4u32.to_le_bytes());
+        int.extend_from_slice(&0u16.to_le_bytes());
+        int.extend_from_slice(&32u16.to_le_bytes());
+
+        let mut data = Vec::new();
+        data.extend_from_slice(&class_word(6, 1, 3).to_le_bytes());
+        data.extend_from_slice(&24u32.to_le_bytes());
+        compound_v1_member(&mut data, "x", 0, &float);
+        compound_v1_member(&mut data, "name", 4, &string);
+        compound_v1_member(&mut data, "count", 20, &int);
+
+        let mut cursor = Cursor::new(&data);
+        let msg = parse(&mut cursor, data.len()).unwrap();
+        match &msg.datatype {
+            Datatype::Compound { size, fields } => {
+                assert_eq!(*size, 24);
+                let names: Vec<_> = fields
+                    .iter()
+                    .map(|f| (f.name.as_str(), f.byte_offset))
+                    .collect();
+                assert_eq!(names, [("x", 0), ("name", 4), ("count", 20)]);
+                assert!(matches!(
+                    fields[2].datatype,
+                    Datatype::FixedPoint {
+                        size: 4,
+                        signed: true,
+                        ..
+                    }
+                ));
+            }
+            other => panic!("expected Compound, got {:?}", other),
+        }
+        assert_eq!(cursor.position() as usize, data.len());
+    }
+
     #[test]
     fn parse_compound_v3_variable_member_offsets() {
         let mut data = Vec::new();
@@ -836,6 +952,89 @@ mod tests {
     }
 
     #[test]
+    fn parse_enum_member_names_across_versions() {
+        let expected = [
+            ("bare", 2),
+            ("urban", 3),
+            ("vegetation", 1),
+            ("water", 0),
+            ("abcdefg", 4),
+            ("abcdefgh", 5),
+        ];
+        for version in [1, 2, 3] {
+            // Descriptions may also be nested at an unaligned buffer position.
+            for prefix_len in [0, 3] {
+                let mut data = vec![0; prefix_len];
+                data.extend_from_slice(&class_word(8, version, 6).to_le_bytes());
+                data.extend_from_slice(&1u32.to_le_bytes());
+                data.extend_from_slice(&class_word(0, 1, 0).to_le_bytes());
+                data.extend_from_slice(&1u32.to_le_bytes());
+                data.extend_from_slice(&[0, 0, 8, 0]);
+
+                // The u8 base description is 12 bytes, so the first name is
+                // already off the buffer's 8-byte grid even without a prefix.
+                if version < 3 {
+                    data.extend_from_slice(b"bare\0\0\0\0urban\0\0\0");
+                    data.extend_from_slice(b"vegetation\0\0\0\0\0\0water\0\0\0");
+                    // Include names whose terminator ends on or crosses an
+                    // 8-byte boundary.
+                    data.extend_from_slice(b"abcdefg\0abcdefgh\0\0\0\0\0\0\0\0");
+                } else {
+                    data.extend_from_slice(b"bare\0urban\0vegetation\0water\0abcdefg\0abcdefgh\0");
+                }
+                data.extend_from_slice(&[2, 3, 1, 0, 4, 5]);
+                let description_end = data.len();
+                data.push(0xAB); // The next field must remain untouched.
+
+                let mut cursor = Cursor::new(&data);
+                cursor.skip(prefix_len).unwrap();
+                let (datatype, size) = parse_datatype_description(&mut cursor).unwrap();
+                assert_eq!(size, 1);
+                assert_eq!(
+                    datatype,
+                    Datatype::Enum {
+                        base: Box::new(Datatype::FixedPoint {
+                            size: 1,
+                            signed: false,
+                            byte_order: ByteOrder::LittleEndian,
+                        }),
+                        members: expected
+                            .iter()
+                            .map(|&(name, value)| EnumMember {
+                                name: name.into(),
+                                value: vec![value],
+                            })
+                            .collect(),
+                    },
+                    "version {version}, prefix {prefix_len}"
+                );
+                assert_eq!(cursor.position() as usize, description_end);
+                assert_eq!(cursor.read_u8().unwrap(), 0xAB);
+            }
+        }
+    }
+
+    #[test]
+    fn parse_enum_rejects_truncated_name_padding() {
+        for version in [1, 2] {
+            let mut data = Vec::new();
+            data.extend_from_slice(&class_word(8, version, 1).to_le_bytes());
+            data.extend_from_slice(&1u32.to_le_bytes());
+            data.extend_from_slice(&class_word(0, 1, 0).to_le_bytes());
+            data.extend_from_slice(&1u32.to_le_bytes());
+            data.extend_from_slice(&[0, 0, 8, 0]);
+            // A name and value fit, but the required name padding is missing.
+            data.extend_from_slice(b"x\0\x01");
+
+            let mut cursor = Cursor::new(&data);
+            assert!(matches!(
+                parse_datatype_description(&mut cursor),
+                Err(Error::UnexpectedEof { .. })
+            ));
+        }
+    }
+
+    #[test]
     fn bitfield_datatype_parses_size_and_byte_order() {
         let mut data = Vec::new();
         // class=4 (bitfield), version=1, flags: bit0=0 (LE)
@@ -854,6 +1053,64 @@ mod tests {
             }
             other => panic!("expected Bitfield, got {:?}", other),
         }
+    }
+
+    fn datatype_with_size(class: u8, flags: u32, size: u32, properties: &[u8]) -> Vec<u8> {
+        let mut data = Vec::new();
+        data.extend_from_slice(&class_word(class, 1, flags).to_le_bytes());
+        data.extend_from_slice(&size.to_le_bytes());
+        data.extend_from_slice(properties);
+        data
+    }
+
+    #[test]
+    fn zero_width_datatypes_are_rejected() {
+        let cases: [(&str, Vec<u8>); 7] = [
+            ("fixed-point", datatype_with_size(0, 0, 0, &[0; 4])),
+            ("floating-point", datatype_with_size(1, 0x20, 0, &[0; 12])),
+            ("time", datatype_with_size(2, 0, 0, &[0; 2])),
+            ("bitfield", datatype_with_size(4, 0, 0, &[0; 4])),
+            ("opaque", datatype_with_size(5, 0, 0, &[])),
+            ("compound", datatype_with_size(6, 0, 0, &[])),
+            ("reference", datatype_with_size(7, 0, 0, &[])),
+        ];
+        for (class, data) in cases {
+            let err = parse(&mut Cursor::new(&data), data.len()).unwrap_err();
+            assert!(
+                matches!(&err, Error::InvalidData(message) if message == &format!("{class} datatype has size 0")),
+                "{class}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn zero_sized_array_dimension_is_rejected() {
+        let mut data = Vec::new();
+        data.extend_from_slice(&class_word(10, 3, 0).to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
+        data.push(1); // rank
+        data.extend_from_slice(&0u32.to_le_bytes()); // dimension 0
+        data.extend_from_slice(&datatype_with_size(0, 0, 4, &[0, 0, 32, 0]));
+        let err = parse(&mut Cursor::new(&data), data.len()).unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidData(message) if message.contains("zero-sized dimension")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn numeric_datatype_sizes_are_not_truncated() {
+        for size in [256u32, 264] {
+            let data = datatype_with_size(0, 0, size, &[0; 4]);
+            let err = parse(&mut Cursor::new(&data), data.len()).unwrap_err();
+            assert!(matches!(err, Error::UnsupportedEncoding(_)), "{err}");
+        }
+        let data = datatype_with_size(0, 0, 255, &[0; 4]);
+        let msg = parse(&mut Cursor::new(&data), data.len()).unwrap();
+        assert!(matches!(
+            msg.datatype,
+            Datatype::FixedPoint { size: 255, .. }
+        ));
     }
 
     #[test]

@@ -36,13 +36,13 @@ addition to round-tripping through the sibling reader crates.
 | NetCDF-4 (HDF5-backed) | ✓ | ✓ |
 | Chunked layouts (incl. unlimited dims) | ✓ | ✓ |
 | Filters: deflate, shuffle, fletcher32 | ✓ | ✓ |
-| Filters: lz4, nbit, scaleoffset | ✓ | — |
+| Filters: lz4, nbit, scaleoffset, szip | ✓ | — |
 | Compound / enum / opaque / array / vlen / string datatypes | ✓ | ✓ |
 | Dimension scales (`DIMENSION_LIST` + `REFERENCE_LIST`) | ✓ | ✓ |
-| CF conventions (unpack, mask, calendars) | ✓ | n/a |
-| szip filter, virtual datasets | — | — |
+| CF conventions (unpack, mask, `_Unsigned`, calendars) | ✓ | n/a |
+| Virtual datasets | — | — |
 
-The minimum supported Rust version is 1.81. Reads are hardened against malformed
+The minimum supported Rust version is 1.85. Reads are hardened against malformed
 input: bounds-checked cursors, cycle detection in B-tree/heap/object-header
 traversals, recursion-depth limits, and file-size-bounded allocation. The reader
 crates are exercised by a corpus/property/fuzz suite in addition to
@@ -100,14 +100,13 @@ for slice in file.iter_slices::<f32>("temperature", 0)? {
     println!("  step shape: {:?}", data.shape());
 }
 
-// In-memory open with custom NC4 cache/filter options
+// In-memory open with custom NC4 cache and read limits
 let bytes = std::fs::read("era5.nc")?;
 let file = NcFile::from_bytes_with_options(&bytes, netcdf_reader::NcOpenOptions {
     chunk_cache_bytes: 8 * 1024 * 1024,
     chunk_cache_slots: 257,
-    metadata_mode: netcdf_reader::NcMetadataMode::Strict,
-    #[cfg(feature = "netcdf4")]
-    filter_registry: None,
+    max_read_bytes: 1024 * 1024 * 1024,
+    ..Default::default()
 })?;
 ```
 
@@ -168,10 +167,10 @@ let (_format, nc4_bytes) =
 ## Features
 
 **HDF5**
-- Superblock v0-v3 and object header v1/v2 with checksum verification
+- Superblock v0-v3, including files behind a user block, and object header v1/v2 with checksum verification
 - Compact, contiguous, and chunked layouts
 - All chunk index types: v1/v2 B-tree, single-chunk, implicit, Fixed Array, Extensible Array
-- Deflate, shuffle, Fletcher-32, N-Bit, ScaleOffset, and optional LZ4 filters
+- Deflate, shuffle, Fletcher-32, N-Bit, ScaleOffset, SZIP, and optional LZ4 filters
 - Custom filters via `FilterRegistry`
 - Fixed-length strings, HDF5 variable-length strings, and byte-vlen string datasets
 - Dense-link resolution, soft-link resolution, optional external-link resolution, committed datatypes, global heap strings, and object references
@@ -182,6 +181,7 @@ let (_format, nc4_bytes) =
 **NetCDF**
 - CDF-1, CDF-2, CDF-5, and NetCDF-4
 - Automatic format detection
+- In-memory opens that don't copy owned or shared bytes (`NcFile::from_vec`, `from_shared_bytes`, `from_owner`)
 - Unified typed reads across formats
 - Unified string reads for classic char arrays and NetCDF-4 string variables
 - NetCDF-4 user-defined reads for enum, opaque, compound, fixed-size array,
@@ -211,14 +211,14 @@ This project reads files. It does not provide distributed parallel I/O APIs.
 
 ## Feature flags
 
-Minimum supported Rust version: 1.81.
+Minimum supported Rust version: 1.85.
 
 ```toml
 [dependencies]
-netcdf-reader = "0.9.1"           # CDF-1/2/5 + NetCDF-4 (default)
-netcdf-reader = { version = "0.9.1", default-features = false }  # CDF-1/2/5 only
-netcdf-writer = "0.9.1"           # Classic + NetCDF-4 writer (default)
-hdf5-writer = "0.9.1"             # Raw HDF5 writer
+netcdf-reader = "0.13.0"           # CDF-1/2/5 + NetCDF-4 (default)
+netcdf-reader = { version = "0.13.0", default-features = false }  # CDF-1/2/5 only
+netcdf-writer = "0.13.0"           # Classic + NetCDF-4 writer (default)
+hdf5-writer = "0.13.0"             # Raw HDF5 writer
 ```
 
 | Flag | Default | Description |

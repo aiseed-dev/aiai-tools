@@ -757,7 +757,10 @@ impl FractalHeap {
             });
         }
 
-        if heap_id.len() < 1 + usize::from(length_size) {
+        // HDF5 (H5HFhuge.c) keys an indirect huge object by
+        // min(id_len - 1, sizeof(hsize_t)) bytes.
+        let key_len = (heap_id.len().saturating_sub(1)).min(8);
+        if key_len == 0 {
             return Err(Error::InvalidData(
                 "huge fractal heap ID is too short".into(),
             ));
@@ -767,7 +770,7 @@ impl FractalHeap {
         }
 
         let mut key_cursor = Cursor::new(&heap_id[1..]);
-        let object_id = key_cursor.read_length(length_size)?;
+        let object_id = key_cursor.read_uvar(key_len)?;
 
         let header = if let Some(storage) = storage {
             crate::btree_v2::BTreeV2Header::parse_at_storage(
@@ -1006,10 +1009,7 @@ impl FractalHeap {
         // Validate FHIB signature
         let addr = usize::try_from(indirect_address)
             .map_err(|_| Error::OffsetOutOfBounds(indirect_address))?;
-        if addr
-            .checked_add(4)
-            .map_or(true, |end| end > file_data.len())
-        {
+        if addr.checked_add(4).is_none_or(|end| end > file_data.len()) {
             return Err(Error::OffsetOutOfBounds(indirect_address));
         }
         if file_data[addr..addr + 4] != FHIB_SIGNATURE {
@@ -1075,7 +1075,7 @@ impl FractalHeap {
                             .map_err(|_| Error::OffsetOutOfBounds(entry_pos))?;
                         if entry_pos_usize
                             .checked_add(entry_len)
-                            .map_or(true, |end| end > file_data.len())
+                            .is_none_or(|end| end > file_data.len())
                         {
                             return Err(Error::OffsetOutOfBounds(entry_pos));
                         }
@@ -1143,7 +1143,7 @@ impl FractalHeap {
                             .map_err(|_| Error::OffsetOutOfBounds(entry_pos))?;
                         if entry_pos_usize
                             .checked_add(usize::from(offset_size))
-                            .map_or(true, |end| end > file_data.len())
+                            .is_none_or(|end| end > file_data.len())
                         {
                             return Err(Error::OffsetOutOfBounds(entry_pos));
                         }

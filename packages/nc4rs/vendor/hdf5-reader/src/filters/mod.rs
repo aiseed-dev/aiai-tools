@@ -5,6 +5,7 @@ pub mod lz4;
 pub mod nbit;
 pub mod scaleoffset;
 pub mod shuffle;
+pub mod szip;
 
 use std::collections::HashMap;
 
@@ -49,6 +50,7 @@ impl FilterRegistry {
         registry.register_builtin(FILTER_DEFLATE);
         registry.register_builtin(FILTER_SHUFFLE);
         registry.register_builtin(FILTER_FLETCHER32);
+        registry.register_builtin(FILTER_SZIP);
         registry.register_builtin(FILTER_NBIT);
         registry.register_builtin(FILTER_SCALEOFFSET);
         #[cfg(feature = "lz4")]
@@ -176,10 +178,34 @@ pub fn apply_pipeline_with_limit(
             None => data,
         };
 
+        // A decoded intermediate may still be compressed by an earlier filter.
+        // Its bound is the forward encoded-size bound of that prefix, not the
+        // final chunk size (e.g. two DEFLATE filters on an eight-byte chunk).
+        // A prefix with no known bound leaves the stage unbounded; the final
+        // output is still checked against the limit.
+        let stage_limit = max_output_len.and_then(|n| {
+            filters[..i]
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| filter_mask & (1 << j) == 0)
+                .try_fold(n, |n, (_, earlier)| {
+                    let custom = registry.is_some_and(|reg| {
+                        matches!(
+                            reg.filters.get(&earlier.id),
+                            Some(FilterImplementation::Custom(_))
+                        )
+                    });
+                    if custom {
+                        None
+                    } else {
+                        encoded_size_bound(earlier.id, n)
+                    }
+                })
+        });
         owned = Some(if let Some(reg) = registry {
-            reg.apply_with_limit(filter, input, element_size, max_output_len)?
+            reg.apply_with_limit(filter, input, element_size, stage_limit)?
         } else {
-            apply_builtin_filter_with_limit(filter, input, element_size, max_output_len)?
+            apply_builtin_filter_with_limit(filter, input, element_size, stage_limit)?
         });
     }
 
@@ -188,39 +214,42 @@ pub fn apply_pipeline_with_limit(
     Ok(output)
 }
 
+/// Absolute ceiling on one built-in filter's decoded output: one byte past
+/// the largest chunk HDF5 permits, so the usual `expected + 1` limit still
+/// detects over-long streams at the format maximum.
+const MAX_FILTER_OUTPUT: usize = crate::HDF5_MAX_CHUNK_BYTES.saturating_add(1);
+
 fn apply_builtin_filter_with_limit(
     filter: &FilterDescription,
     data: &[u8],
     element_size: usize,
     max_output_len: Option<usize>,
 ) -> Result<Vec<u8>> {
+    // Built-in decoders size their output from file content, so every call is
+    // bounded, including callers that pass no limit.
+    let limit = max_output_len.map_or(MAX_FILTER_OUTPUT, |n| n.min(MAX_FILTER_OUTPUT));
     match filter.id {
-        FILTER_DEFLATE => match max_output_len {
-            Some(max_output_len) => deflate::decompress_with_limit(data, max_output_len),
-            None => deflate::decompress(data),
-        },
+        FILTER_DEFLATE => deflate::decompress_with_limit(data, limit),
         FILTER_SHUFFLE => Ok(shuffle::unshuffle(data, element_size)),
         FILTER_FLETCHER32 => fletcher32::verify_and_strip(data),
-        FILTER_SZIP => Err(Error::UnsupportedFilter("szip".into())),
-        FILTER_NBIT => match max_output_len {
-            Some(max_output_len) => {
-                nbit::decompress_with_limit(data, &filter.client_data, max_output_len)
-            }
-            None => nbit::decompress(data, &filter.client_data),
-        },
-        FILTER_SCALEOFFSET => match max_output_len {
-            Some(max_output_len) => {
-                scaleoffset::decompress_with_limit(data, &filter.client_data, max_output_len)
-            }
-            None => scaleoffset::decompress(data, &filter.client_data),
-        },
+        FILTER_SZIP => szip::decompress_with_limit(data, &filter.client_data, limit),
+        FILTER_NBIT => nbit::decompress_with_limit(data, &filter.client_data, limit),
+        FILTER_SCALEOFFSET => scaleoffset::decompress_with_limit(data, &filter.client_data, limit),
         #[cfg(feature = "lz4")]
-        FILTER_LZ4 => match max_output_len {
-            Some(max_output_len) => lz4::decompress_with_limit(data, max_output_len),
-            None => lz4::decompress(data),
-        },
+        FILTER_LZ4 => lz4::decompress_with_limit(data, limit),
         id => Err(Error::UnsupportedFilter(format!("filter id {}", id))),
     }
+}
+
+/// A zero-filled filter output buffer, or an error when it cannot be allocated: a corrupted
+/// chunk shape or size field must fail the read, not abort the process.
+pub(crate) fn zeroed_output(len: usize, context: &str) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(len).map_err(|_| {
+        Error::DecompressionError(format!("{context}: cannot allocate {len} output bytes"))
+    })?;
+    out.resize(len, 0);
+    Ok(out)
 }
 
 fn validate_output_limit(context: &str, len: usize, max_output_len: Option<usize>) -> Result<()> {
@@ -234,12 +263,73 @@ fn validate_output_limit(context: &str, len: usize, max_output_len: Option<usize
     Ok(())
 }
 
+/// Forward encoded-size bound of a built-in filter applied to `n` bytes, or
+/// `None` when the codec has no bound known here (unknown filters, LZ4).
+fn encoded_size_bound(id: u16, n: usize) -> Option<usize> {
+    Some(match id {
+        // zlib's compressBound.
+        FILTER_DEFLATE => n
+            .saturating_add(n >> 12)
+            .saturating_add(n >> 14)
+            .saturating_add(n >> 25)
+            .saturating_add(13),
+        FILTER_FLETCHER32 => n.saturating_add(4),
+        // HDF5 scale-offset header plus at most one padding byte.
+        FILTER_SCALEOFFSET => n.saturating_add(22),
+        FILTER_SHUFFLE | FILTER_NBIT => n,
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use flate2::write::ZlibEncoder;
     use flate2::Compression;
     use std::io::Write;
+
+    fn zlib(data: &[u8]) -> Vec<u8> {
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(data).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    #[test]
+    fn intermediate_stages_are_bounded_by_the_earlier_filters() {
+        // DEFLATE twice on an eight-byte chunk: the inner stream is longer
+        // than the chunk.
+        let raw = (-3.0f64).to_le_bytes();
+        let once = zlib(&raw);
+        let twice = zlib(&once);
+        assert!(once.len() > raw.len());
+        let filters = vec![
+            FilterDescription {
+                id: FILTER_DEFLATE,
+                name: None,
+                client_data: vec![1],
+            };
+            2
+        ];
+        for registry in [None, Some(FilterRegistry::new())] {
+            let registry = registry.as_ref();
+            assert_eq!(
+                apply_pipeline_with_limit(&twice, &filters, 0, 8, registry, Some(8)).unwrap(),
+                raw
+            );
+            // Second filter skipped (mask bit 1): one DEFLATE stream remains.
+            assert_eq!(
+                apply_pipeline_with_limit(&once, &filters, 0b10, 8, registry, Some(8)).unwrap(),
+                raw
+            );
+        }
+
+        assert_eq!(encoded_size_bound(FILTER_SCALEOFFSET, 256), Some(278));
+        assert_eq!(
+            encoded_size_bound(FILTER_DEFLATE, usize::MAX),
+            Some(usize::MAX)
+        );
+        assert_eq!(encoded_size_bound(50000, 256), None);
+    }
 
     #[test]
     fn filter_registry_default() {

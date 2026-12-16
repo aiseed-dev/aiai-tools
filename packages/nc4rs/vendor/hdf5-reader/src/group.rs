@@ -1,3 +1,5 @@
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::attribute_api::{
@@ -30,10 +32,36 @@ pub struct Group {
     pub(crate) root_address: u64,
 }
 
+/// Target of a symbol table entry in an old-style group.
+enum OldStyleTarget {
+    /// Object header address.
+    Hard(u64),
+    /// Soft link value (symbol table entry cache type 2).
+    Soft(String),
+}
+
+/// Names and targets of an old-style group, cached per group address.
+pub(crate) struct OldGroupEntries {
+    entries: Vec<(String, OldStyleTarget)>,
+    names: std::collections::HashMap<String, usize>,
+}
 #[derive(Clone)]
 struct ChildEntry {
     name: String,
     location: ObjectLocation,
+    /// The link's stored creation order, when its group tracks it.
+    creation_order: Option<u64>,
+}
+
+impl ChildEntry {
+    /// Links with the same identity are one child, whichever storage holds them.
+    fn identity(&self) -> (String, u64, *const FileContext) {
+        (
+            self.name.clone(),
+            self.location.address,
+            Arc::as_ptr(&self.location.context),
+        )
+    }
 }
 
 #[derive(Clone)]
@@ -41,6 +69,68 @@ struct ObjectLocation {
     context: Arc<FileContext>,
     address: u64,
     root_address: u64,
+}
+
+/// State for one top-level link resolution.
+///
+/// The depth is the number of soft or external links being expanded on the
+/// current stack, including links met while resolving the intermediate
+/// components of another link's target path, so `/s -> "/s/x"` cannot restart
+/// the count. `active` rejects a link that is re-entered while it is still being
+/// expanded, and `expansions` bounds the total work of one top-level link so
+/// that non-cyclic link fan-out cannot grow exponentially.
+#[derive(Default)]
+struct LinkWalk {
+    active: RefCell<Vec<(usize, u64, String)>>,
+    expansions: Cell<u32>,
+}
+
+impl LinkWalk {
+    /// Maximum nesting depth of soft and external links.
+    const MAX_DEPTH: u32 = 16;
+    /// Maximum number of link expansions in one top-level resolution.
+    const MAX_EXPANSIONS: u32 = 1024;
+
+    fn enter(&self, file: usize, base: u64, target: &str, link_kind: &str) -> Result<()> {
+        let mut active = self.active.borrow_mut();
+        if active.len() as u32 >= Self::MAX_DEPTH {
+            return Err(Error::Other(format!(
+                "{} resolution exceeded maximum depth ({}) — possible cycle at '{}'",
+                link_kind,
+                Self::MAX_DEPTH,
+                target,
+            )));
+        }
+        if active
+            .iter()
+            .any(|(f, b, t)| *f == file && *b == base && t == target)
+        {
+            return Err(Error::Other(format!(
+                "{} cycle detected at '{}'",
+                link_kind, target
+            )));
+        }
+        // A listing resolves each child link as its own top-level resolution.
+        if active.is_empty() {
+            self.expansions.set(0);
+        }
+        let expansions = self.expansions.get() + 1;
+        if expansions > Self::MAX_EXPANSIONS {
+            return Err(Error::Other(format!(
+                "{} resolution exceeded maximum expansions ({}) at '{}'",
+                link_kind,
+                Self::MAX_EXPANSIONS,
+                target,
+            )));
+        }
+        self.expansions.set(expansions);
+        active.push((file, base, target.to_string()));
+        Ok(())
+    }
+
+    fn leave(&self) {
+        self.active.borrow_mut().pop();
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,6 +186,17 @@ impl Group {
         self.context.superblock.length_size
     }
 
+    /// Resolve a file-local variable-length attribute reference. The payload
+    /// contains the declared element count times `base_element_size` bytes.
+    pub fn resolve_vlen_reference_bytes(
+        &self,
+        reference: &[u8],
+        base_element_size: usize,
+    ) -> Result<Vec<u8>> {
+        self.context
+            .resolve_vlen_reference_bytes(reference, base_element_size)
+    }
+
     /// Parse (or retrieve from cache) the object header at the given address.
     fn cached_header(&self, addr: u64) -> Result<Arc<crate::object_header::ObjectHeader>> {
         self.context.get_or_parse_header(addr)
@@ -145,9 +246,29 @@ impl Group {
         Ok((groups, datasets))
     }
 
+    /// Names of the child groups and child datasets, in listing order,
+    /// without opening the datasets or reading their attributes. Cheaper than
+    /// [`Group::members`] when only the names are needed.
+    pub fn member_names(&self) -> Result<(Vec<String>, Vec<String>)> {
+        let mut groups = Vec::new();
+        let mut datasets = Vec::new();
+        for child in self.resolve_children()? {
+            match self.child_object_kind(&child)? {
+                ChildObjectKind::Group => groups.push(child.name),
+                ChildObjectKind::Dataset => datasets.push(child.name),
+                ChildObjectKind::Other => {}
+            }
+        }
+        Ok((groups, datasets))
+    }
+
     /// Get a child group by name.
     pub fn group(&self, name: &str) -> Result<Group> {
-        if let Some(child) = self.resolve_child(name)? {
+        self.group_in_walk(name, &LinkWalk::default())
+    }
+
+    fn group_in_walk(&self, name: &str, walk: &LinkWalk) -> Result<Group> {
+        if let Some(child) = self.resolve_child_with_link_depth(name, walk)? {
             return match self.child_object_kind(&child)? {
                 ChildObjectKind::Group => Ok(Group::new(
                     child.location.context.clone(),
@@ -184,6 +305,13 @@ impl Group {
         Err(Error::DatasetNotFound(name.to_string()))
     }
 
+    /// The group's attributes as stored, each with the exact bytes of its
+    /// datatype (see [`crate::RawAttribute`]). Values are not decoded; the
+    /// object header is parsed again for each call.
+    pub fn raw_attributes(&self) -> Result<Vec<crate::RawAttribute>> {
+        crate::attribute_api::collect_raw_attributes(&self.context, self.address)
+    }
+
     /// List attributes on this group.
     pub fn attributes(&self) -> Result<Vec<Attribute>> {
         // `cached_header` already resolves shared messages, including those
@@ -204,9 +332,7 @@ impl Group {
                 decoded_vlen_strings_storage(
                     &attr.datatype,
                     &attr.raw_data,
-                    self.context.storage.as_ref(),
-                    self.offset_size(),
-                    self.length_size(),
+                    self.context.as_ref(),
                     element_count,
                 )
             });
@@ -215,18 +341,11 @@ impl Group {
                     base,
                     kind: VarLenKind::String,
                     ..
-                } if matches!(
-                    base.as_ref(),
-                    crate::messages::datatype::Datatype::FixedPoint { size: 1, .. }
-                ) && matches!(attr.dataspace.num_elements(), Ok(1)) =>
+                } if base.is_vlen_string_base()
+                    && matches!(attr.dataspace.num_elements(), Ok(1)) =>
                 {
-                    resolve_vlen_bytes_storage(
-                        &attr.raw_data,
-                        self.context.storage.as_ref(),
-                        self.offset_size(),
-                        self.length_size(),
-                    )
-                    .unwrap_or_else(|| attr.raw_data.clone())
+                    resolve_vlen_bytes_storage(&attr.raw_data, self.context.as_ref())
+                        .unwrap_or_else(|_| attr.raw_data.clone())
                 }
                 _ => attr.raw_data.clone(),
             };
@@ -257,17 +376,17 @@ impl Group {
     /// Resolve children from the object header.
     /// Handles both old-style (symbol table) and new-style (link messages) groups.
     fn resolve_children(&self) -> Result<Vec<ChildEntry>> {
-        self.resolve_children_with_link_depth(0)
+        self.resolve_children_with_link_depth(&LinkWalk::default())
     }
 
     fn resolve_child(&self, name: &str) -> Result<Option<ChildEntry>> {
-        self.resolve_child_with_link_depth(name, 0)
+        self.resolve_child_with_link_depth(name, &LinkWalk::default())
     }
 
     fn resolve_child_with_link_depth(
         &self,
         name: &str,
-        link_depth: u32,
+        walk: &LinkWalk,
     ) -> Result<Option<ChildEntry>> {
         let header = self.cached_header(self.address)?;
 
@@ -277,10 +396,14 @@ impl Group {
         for msg in &header.messages {
             match msg {
                 HdfMessage::SymbolTable(st) => {
-                    return Ok(self
-                        .resolve_old_style_group_storage(st)?
-                        .into_iter()
-                        .find(|child| child.name == name));
+                    let entries = self.old_group_entries(st)?;
+                    return Ok(entries
+                        .names
+                        .get(name)
+                        .and_then(|&idx| entries.entries.get(idx))
+                        .and_then(|(entry_name, target)| {
+                            self.resolve_old_style_target(entry_name.clone(), target, walk)
+                        }));
                 }
                 HdfMessage::Link(link) if link.name == name => {
                     matching_compact_link = Some(link.clone());
@@ -293,22 +416,22 @@ impl Group {
         }
 
         if let Some(link) = matching_compact_link {
-            if let Some(child) = self.resolve_link_message_target(&link, link_depth)? {
+            if let Some(child) = self.resolve_link_message_target(&link, walk)? {
                 return Ok(Some(child));
             }
         }
 
         if let Some(ref li) = link_info {
             if !Cursor::is_undefined_offset(li.fractal_heap_address, self.offset_size()) {
-                return self.resolve_dense_link_storage(li, name, link_depth);
+                return self.resolve_dense_link_storage(li, name, walk);
             }
         }
 
         Ok(None)
     }
 
-    /// Resolve children with a soft-link depth counter to prevent cycles.
-    fn resolve_children_with_link_depth(&self, link_depth: u32) -> Result<Vec<ChildEntry>> {
+    /// Resolve children with a shared link walk to prevent cycles.
+    fn resolve_children_with_link_depth(&self, walk: &LinkWalk) -> Result<Vec<ChildEntry>> {
         let header = self.cached_header(self.address)?;
 
         let mut children = Vec::new();
@@ -323,7 +446,14 @@ impl Group {
             match msg {
                 HdfMessage::SymbolTable(st) => {
                     found_symbol_table = true;
-                    children = self.resolve_old_style_group_storage(st)?;
+                    let entries = self.old_group_entries(st)?;
+                    children = entries
+                        .entries
+                        .iter()
+                        .filter_map(|(name, target)| {
+                            self.resolve_old_style_target(name.clone(), target, walk)
+                        })
+                        .collect();
                 }
                 HdfMessage::Link(link) => {
                     links.push(link.clone());
@@ -337,22 +467,28 @@ impl Group {
 
         if !found_symbol_table {
             // New-style group: use compact links from header messages
-            self.resolve_link_targets(&links, link_depth, &mut children)?;
+            self.resolve_link_targets(&links, walk, &mut children)?;
 
             // Dense-link storage can coexist with compact links, so merge both.
             if let Some(ref li) = link_info {
                 if !Cursor::is_undefined_offset(li.fractal_heap_address, self.offset_size()) {
-                    for child in self.resolve_dense_links_storage(li, link_depth)? {
-                        let is_duplicate = children.iter().any(|existing| {
-                            existing.name == child.name
-                                && existing.location.address == child.location.address
-                                && Arc::ptr_eq(&existing.location.context, &child.location.context)
-                        });
-                        if !is_duplicate {
+                    let mut seen: HashSet<_> = children.iter().map(ChildEntry::identity).collect();
+                    for child in self.resolve_dense_links_storage(li, walk)? {
+                        if seen.insert(child.identity()) {
                             children.push(child);
                         }
                     }
                 }
+            }
+
+            // Storage order is not creation order: libhdf5 places compact link
+            // messages wherever the object header has room, and dense links
+            // sit in name-hash order. When the group tracks creation order
+            // (every link carries one, as in all NetCDF-4 groups), list the
+            // children in it, as `H5Literate(H5_INDEX_CRT_ORDER)` and netcdf-c
+            // do. A stable sort keeps any equal values in storage order.
+            if children.iter().all(|child| child.creation_order.is_some()) {
+                children.sort_by_key(|child| child.creation_order);
             }
         }
 
@@ -363,11 +499,11 @@ impl Group {
     fn resolve_link_targets(
         &self,
         links: &[LinkMessage],
-        link_depth: u32,
+        walk: &LinkWalk,
         children: &mut Vec<ChildEntry>,
     ) -> Result<()> {
         for link in links {
-            if let Some(child) = self.resolve_link_message_target(link, link_depth)? {
+            if let Some(child) = self.resolve_link_message_target(link, walk)? {
                 children.push(child);
             }
         }
@@ -377,30 +513,74 @@ impl Group {
     fn resolve_link_message_target(
         &self,
         link: &LinkMessage,
-        link_depth: u32,
+        walk: &LinkWalk,
     ) -> Result<Option<ChildEntry>> {
         match &link.target {
             LinkTarget::Hard { address } => Ok(Some(ChildEntry {
                 name: link.name.clone(),
                 location: self.local_location(*address),
+                creation_order: link.creation_order,
             })),
-            LinkTarget::Soft { path } => Ok(self
-                .resolve_soft_link_depth(path, link_depth)
-                .ok()
-                .map(|location| ChildEntry {
-                    name: link.name.clone(),
-                    location,
-                })),
+            LinkTarget::Soft { path } => {
+                Ok(self
+                    .resolve_soft_link(path, walk)
+                    .ok()
+                    .map(|location| ChildEntry {
+                        name: link.name.clone(),
+                        location,
+                        creation_order: link.creation_order,
+                    }))
+            }
             LinkTarget::External { filename, path } => Ok(self
-                .resolve_external_link_depth(filename, path, link_depth)?
+                .resolve_external_link(filename, path, walk)?
                 .map(|location| ChildEntry {
                     name: link.name.clone(),
                     location,
+                    creation_order: link.creation_order,
                 })),
         }
     }
 
-    fn resolve_old_style_group_storage(&self, st: &SymbolTableMessage) -> Result<Vec<ChildEntry>> {
+    /// Resolve a symbol table entry. Like soft links in link messages, a soft
+    /// link whose target cannot be resolved is left out.
+    fn resolve_old_style_target(
+        &self,
+        name: String,
+        target: &OldStyleTarget,
+        walk: &LinkWalk,
+    ) -> Option<ChildEntry> {
+        let location = match target {
+            OldStyleTarget::Hard(address) => self.local_location(*address),
+            OldStyleTarget::Soft(path) => self.resolve_soft_link(path, walk).ok()?,
+        };
+        Some(ChildEntry {
+            name,
+            location,
+            creation_order: None,
+        })
+    }
+
+    /// Read the group's entries without holding the file-wide cache lock.
+    fn old_group_entries(&self, st: &SymbolTableMessage) -> Result<Arc<OldGroupEntries>> {
+        if let Some(cached) = self.context.old_groups.lock().get(&self.address).cloned() {
+            return Ok(cached);
+        }
+
+        let entries = self.read_old_style_group_storage(st)?;
+        let mut names = std::collections::HashMap::new();
+        for (idx, (name, _)) in entries.iter().enumerate() {
+            names.entry(name.clone()).or_insert(idx);
+        }
+        let value = Arc::new(OldGroupEntries { entries, names });
+        let mut cache = self.context.old_groups.lock();
+        Ok(cache.entry(self.address).or_insert(value).clone())
+    }
+
+    /// Names and targets of the entries of an old-style group.
+    fn read_old_style_group_storage(
+        &self,
+        st: &SymbolTableMessage,
+    ) -> Result<Vec<(String, OldStyleTarget)>> {
         let heap = LocalHeap::parse_at_storage(
             self.context.storage.as_ref(),
             st.heap_address,
@@ -418,6 +598,7 @@ impl Group {
             None,
         )?;
 
+        let mut heap_bytes = None;
         let mut children = Vec::new();
         for (_key, snod_address) in &leaves {
             let header_len = 8 + 2 * usize::from(self.offset_size());
@@ -450,12 +631,27 @@ impl Group {
             )?;
 
             for entry in &snod.entries {
-                let name =
-                    heap.get_string_storage(entry.link_name_offset, self.context.storage.as_ref())?;
-                children.push(ChildEntry {
-                    name,
-                    location: self.local_location(entry.object_header_address),
-                });
+                if heap_bytes.is_none() {
+                    let len = usize::try_from(heap.data_segment_size)
+                        .map_err(|_| Error::InvalidData("heap segment exceeds usize".into()))?;
+                    heap_bytes = Some(self.context.read_range(heap.data_segment_address, len)?);
+                }
+                let heap_segment = heap_bytes.as_ref().expect("loaded for first name").as_ref();
+                let name = heap.get_string_segment(entry.link_name_offset, heap_segment)?;
+                let target = if entry.cache_type == 2 {
+                    // A soft link: the scratch pad holds the local heap offset
+                    // of the link value; the object header address is undefined.
+                    let offset = u32::from_le_bytes([
+                        entry.scratch[0],
+                        entry.scratch[1],
+                        entry.scratch[2],
+                        entry.scratch[3],
+                    ]);
+                    OldStyleTarget::Soft(heap.get_string_segment(u64::from(offset), heap_segment)?)
+                } else {
+                    OldStyleTarget::Hard(entry.object_header_address)
+                };
+                children.push((name, target));
             }
         }
 
@@ -465,7 +661,7 @@ impl Group {
     fn resolve_dense_links_storage(
         &self,
         link_info: &LinkInfoMessage,
-        link_depth: u32,
+        walk: &LinkWalk,
     ) -> Result<Vec<ChildEntry>> {
         let heap = FractalHeap::parse_at_storage(
             self.context.storage.as_ref(),
@@ -522,23 +718,24 @@ impl Group {
                     children.push(ChildEntry {
                         name: link_msg.name.clone(),
                         location: self.local_location(*address),
+                        creation_order: link_msg.creation_order,
                     });
                 }
                 LinkTarget::Soft { path } => {
-                    if let Ok(location) = self.resolve_soft_link_depth(path, link_depth) {
+                    if let Ok(location) = self.resolve_soft_link(path, walk) {
                         children.push(ChildEntry {
                             name: link_msg.name.clone(),
                             location,
+                            creation_order: link_msg.creation_order,
                         });
                     }
                 }
                 LinkTarget::External { filename, path } => {
-                    if let Some(location) =
-                        self.resolve_external_link_depth(filename, path, link_depth)?
-                    {
+                    if let Some(location) = self.resolve_external_link(filename, path, walk)? {
                         children.push(ChildEntry {
                             name: link_msg.name.clone(),
                             location,
+                            creation_order: link_msg.creation_order,
                         });
                     }
                 }
@@ -552,7 +749,7 @@ impl Group {
         &self,
         link_info: &LinkInfoMessage,
         name: &str,
-        link_depth: u32,
+        walk: &LinkWalk,
     ) -> Result<Option<ChildEntry>> {
         let heap = FractalHeap::parse_at_storage(
             self.context.storage.as_ref(),
@@ -599,7 +796,7 @@ impl Group {
                 managed_bytes.len(),
             )?;
             if link_msg.name == name {
-                return self.resolve_link_message_target(&link_msg, link_depth);
+                return self.resolve_link_message_target(&link_msg, walk);
             }
         }
 
@@ -635,16 +832,36 @@ impl Group {
             return Ok(None);
         }
 
-        Dataset::from_parsed_header(
+        let context = &child.location.context;
+        let cached = context
+            .dataset_object_cache
+            .lock()
+            .get(&child.location.address)
+            .cloned();
+        if let Some(template) = cached {
+            let mut dataset = Dataset::from_template(context.clone(), template);
+            // An object's metadata is shared, while each link retains its own name.
+            dataset.name = child.name.clone();
+            return Ok(Some(dataset));
+        }
+
+        // Parse outside the cache lock: dense attributes perform storage
+        // reads, which can call back into user-provided storage backends.
+        let dataset = Dataset::from_parsed_header(
             crate::dataset::DatasetParseContext {
-                context: child.location.context.clone(),
+                context: context.clone(),
             },
             child.location.address,
             child.name.clone(),
             header.as_ref(),
         )
-        .map(Some)
-        .map_err(|err| err.with_context(self.child_context(child)))
+        .map_err(|err| err.with_context(self.child_context(child)))?;
+        context
+            .dataset_object_cache
+            .lock()
+            .entry(child.location.address)
+            .or_insert_with(|| dataset.template());
+        Ok(Some(dataset))
     }
 
     fn cached_child_header(
@@ -657,57 +874,51 @@ impl Group {
             .get_or_parse_header(child.location.address)
     }
 
-    /// Maximum nesting depth for soft link resolution.
-    const MAX_SOFT_LINK_DEPTH: u32 = 16;
-
-    fn resolve_soft_link_depth(&self, path: &str, depth: u32) -> Result<ObjectLocation> {
-        self.resolve_path_location(path, depth, "soft link")
+    fn resolve_soft_link(&self, path: &str, walk: &LinkWalk) -> Result<ObjectLocation> {
+        let base = if path.starts_with('/') {
+            self.root_address
+        } else {
+            self.address
+        };
+        walk.enter(Arc::as_ptr(&self.context) as usize, base, path, "soft link")?;
+        let location = self.resolve_path_location(path, walk, "soft link");
+        walk.leave();
+        location
     }
 
-    fn resolve_external_link_depth(
+    fn resolve_external_link(
         &self,
         filename: &str,
         path: &str,
-        depth: u32,
+        walk: &LinkWalk,
     ) -> Result<Option<ObjectLocation>> {
-        if depth >= Self::MAX_SOFT_LINK_DEPTH {
-            return Err(Error::Other(format!(
-                "external link resolution exceeded maximum depth ({}) at '{}:{}'",
-                Self::MAX_SOFT_LINK_DEPTH,
-                filename,
-                path,
-            )));
-        }
-
         let Some(resolver) = self.context.external_link_resolver.as_ref() else {
             return Ok(None);
         };
-        let Some(file) = resolver.resolve_external_link(filename)? else {
-            return Ok(None);
-        };
-        let root = file.root_group()?;
-        Ok(Some(root.resolve_path_location(
-            path,
-            depth + 1,
+        walk.enter(
+            Arc::as_ptr(&self.context) as usize,
+            self.address,
+            &format!("{filename}:{path}"),
             "external link",
-        )?))
+        )?;
+        let location = resolver.resolve_external_link(filename).and_then(|file| {
+            let Some(file) = file else {
+                return Ok(None);
+            };
+            let root = file.root_group()?;
+            root.resolve_path_location(path, walk, "external link")
+                .map(Some)
+        });
+        walk.leave();
+        location
     }
 
     fn resolve_path_location(
         &self,
         path: &str,
-        depth: u32,
+        walk: &LinkWalk,
         link_kind: &str,
     ) -> Result<ObjectLocation> {
-        if depth >= Self::MAX_SOFT_LINK_DEPTH {
-            return Err(Error::Other(format!(
-                "{} resolution exceeded maximum depth ({}) — possible cycle at '{}'",
-                link_kind,
-                Self::MAX_SOFT_LINK_DEPTH,
-                path,
-            )));
-        }
-
         let parts: Vec<&str> = path
             .trim_matches('/')
             .split('/')
@@ -731,12 +942,14 @@ impl Group {
             self.root_address,
         );
 
+        // Intermediate components share the walk, so links met here count
+        // towards the same depth and cycle guard as the link being resolved.
         for &part in &parts[..parts.len() - 1] {
-            current_group = current_group.group(part)?;
+            current_group = current_group.group_in_walk(part, walk)?;
         }
 
         let target_name = parts[parts.len() - 1];
-        if let Some(child) = current_group.resolve_child_with_link_depth(target_name, depth + 1)? {
+        if let Some(child) = current_group.resolve_child_with_link_depth(target_name, walk)? {
             return Ok(child.location);
         }
 
@@ -774,5 +987,86 @@ fn classify_child_header(header: &crate::object_header::ObjectHeader) -> ChildOb
         ChildObjectKind::Group
     } else {
         ChildObjectKind::Other
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ExternalLinkResolver, Hdf5File, OpenOptions};
+
+    const DENSE_GROUP: &[u8] = include_bytes!("../../testdata/hdf5/dense_groups.h5");
+
+    #[test]
+    fn compact_and_dense_links_deduplicate_targets_and_preserve_aliases() {
+        let file = Hdf5File::from_bytes(DENSE_GROUP).unwrap();
+        let root = file.root_group().unwrap();
+        let expected = root.resolve_children().unwrap();
+        let original = &expected[0];
+        let mut header = (*root.cached_header(root.address).unwrap()).clone();
+        for name in [original.name.clone(), "alias".to_string()] {
+            header.messages.push(HdfMessage::Link(LinkMessage {
+                name,
+                target: LinkTarget::Hard {
+                    address: original.location.address,
+                },
+                creation_order: None,
+            }));
+        }
+        root.context
+            .header_cache
+            .lock()
+            .insert(root.address, Arc::new(header));
+
+        let children = root.resolve_children().unwrap();
+        assert_eq!(children.len(), expected.len() + 1);
+        assert_eq!(children[0].name, original.name);
+        assert_eq!(children[1].name, "alias");
+        assert_eq!(children[0].location.address, children[1].location.address);
+        let remaining: Vec<_> = children[2..].iter().map(|child| &child.name).collect();
+        let expected: Vec<_> = expected[1..].iter().map(|child| &child.name).collect();
+        assert_eq!(remaining, expected);
+    }
+
+    #[test]
+    fn links_to_the_same_address_in_different_files_remain_distinct() {
+        struct Resolver(Hdf5File);
+        impl ExternalLinkResolver for Resolver {
+            fn resolve_external_link(&self, _: &str) -> Result<Option<Hdf5File>> {
+                Ok(Some(self.0.clone()))
+            }
+        }
+        let external = Hdf5File::from_bytes(DENSE_GROUP).unwrap();
+        let file = Hdf5File::from_bytes_with_options(
+            DENSE_GROUP,
+            OpenOptions::default().with_external_link_resolver(Arc::new(Resolver(external))),
+        )
+        .unwrap();
+        let root = file.root_group().unwrap();
+        let expected = root.resolve_children().unwrap();
+        let original = &expected[0];
+        let mut header = (*root.cached_header(root.address).unwrap()).clone();
+        header.messages.push(HdfMessage::Link(LinkMessage {
+            name: original.name.clone(),
+            target: LinkTarget::External {
+                filename: "external.h5".into(),
+                path: format!("/{}", original.name),
+            },
+            creation_order: None,
+        }));
+        root.context
+            .header_cache
+            .lock()
+            .insert(root.address, Arc::new(header));
+
+        let children = root.resolve_children().unwrap();
+        assert_eq!(children.len(), expected.len() + 1);
+        assert_eq!(children[0].name, original.name);
+        assert_eq!(children[1].name, original.name);
+        assert_eq!(children[0].location.address, children[1].location.address);
+        assert!(!Arc::ptr_eq(
+            &children[0].location.context,
+            &children[1].location.context
+        ));
     }
 }

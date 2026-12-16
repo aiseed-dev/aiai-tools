@@ -12,9 +12,9 @@ crate-type = ["cdylib"]
 
 [dependencies]
 pyo3 = { version = "0.29", features = ["extension-module", "abi3-py310"] }
-netcdf-core = "0.9.1"
-netcdf-reader = "0.9.1"
-netcdf-writer = "0.9.1"
+netcdf-core = "0.13.0"
+netcdf-reader = "0.13.0"
+netcdf-writer = "0.13.0"
 ndarray = "0.17"
 rayon = "1.12"
 # The fast deflate (zlib-rs) for the vendored hdf5-writer and hdf5-reader

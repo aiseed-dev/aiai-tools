@@ -57,8 +57,10 @@ fn type_of(dtype: &str) -> PyResult<NcType> {
     })
 }
 
-/// (dtype, value): the value is a str for text, else a list of numbers
-fn attr_to_py(py: Python<'_>, v: &NcAttrValue) -> PyResult<(String, Py<PyAny>)> {
+/// (dtype, value): the value is a str for text, else a list of numbers. None for compound,
+/// opaque and non-string vlen attributes (netcdf-rust 0.12 and later reads them): nc4rs leaves
+/// them out, as it did when netcdf-rust could not read such a file at all
+fn attr_to_py(py: Python<'_>, v: &NcAttrValue) -> PyResult<Option<(String, Py<PyAny>)>> {
     let (kind, obj) = match v {
         NcAttrValue::Chars(s) => ("str", s.into_pyobject(py)?.into_any()),
         NcAttrValue::Strings(s) => ("strs", s.into_pyobject(py)?.into_any()),
@@ -72,8 +74,9 @@ fn attr_to_py(py: Python<'_>, v: &NcAttrValue) -> PyResult<(String, Py<PyAny>)> 
         NcAttrValue::UInt64s(x) => ("u8", x.into_pyobject(py)?.into_any()),
         NcAttrValue::Floats(x) => ("f4", x.into_pyobject(py)?.into_any()),
         NcAttrValue::Doubles(x) => ("f8", x.into_pyobject(py)?.into_any()),
+        NcAttrValue::UserDefined { .. } => return Ok(None),
     };
-    Ok((kind.to_string(), obj.unbind()))
+    Ok(Some((kind.to_string(), obj.unbind())))
 }
 
 fn attr_from_py(kind: &str, value: &Bound<'_, PyAny>) -> PyResult<NcAttrValue> {
@@ -196,8 +199,9 @@ impl Reader {
         for v in self.f.variables().map_err(io_err)? {
             let mut attrs = Vec::new();
             for a in v.attributes() {
-                let (kind, value) = attr_to_py(py, &a.value)?;
-                attrs.push((a.name.clone(), kind, value));
+                if let Some((kind, value)) = attr_to_py(py, &a.value)? {
+                    attrs.push((a.name.clone(), kind, value));
+                }
             }
             out.push((
                 v.name().to_string(),
@@ -213,8 +217,9 @@ impl Reader {
     fn global_attributes(&self, py: Python<'_>) -> PyResult<Vec<(String, String, Py<PyAny>)>> {
         let mut out = Vec::new();
         for a in self.f.global_attributes().map_err(io_err)? {
-            let (kind, value) = attr_to_py(py, &a.value)?;
-            out.push((a.name.clone(), kind, value));
+            if let Some((kind, value)) = attr_to_py(py, &a.value)? {
+                out.push((a.name.clone(), kind, value));
+            }
         }
         Ok(out)
     }
