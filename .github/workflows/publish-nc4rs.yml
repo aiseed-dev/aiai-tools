@@ -56,8 +56,32 @@ jobs:
           name: sdist
           path: packages/nc4rs/dist/
 
-  pypi:
+  # Before publishing (a version cannot be put on PyPI twice): the Linux wheel and a build
+  # from the sdist both pass the tests, which compare with netCDF4
+  test:
     needs: [wheels, sdist]
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        from: [wheel, sdist]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.from == 'wheel' && 'wheels-ubuntu-latest-x86_64' || 'sdist' }}
+          path: dist/
+      - name: Install and test
+        run: |
+          python -m pip install numpy netCDF4 xarray
+          python -m pip install dist/*.${{ matrix.from == 'wheel' && 'whl' || 'tar.gz' }}
+          cp -r packages/nc4rs/tests "$RUNNER_TEMP/tests"
+          cd "$RUNNER_TEMP" && python -m unittest discover -s tests -v
+
+  pypi:
+    needs: [wheels, sdist, test]
     runs-on: ubuntu-latest
     environment: pypi
     permissions:

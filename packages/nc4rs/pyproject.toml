@@ -34,3 +34,10 @@ Issues = "https://github.com/aiseed-dev/aiai-tools/issues"
 python-source = "python"
 module-name = "nc4rs._nc4rs"
 features = []
+# The vendored crates come in through [patch.crates-io], which maturin does not follow:
+# put them in the sdist by hand, so that pip can build from it
+include = [
+    { path = "vendor/hdf5-reader/**/*", format = "sdist" },
+    { path = "vendor/hdf5-writer/**/*", format = "sdist" },
+]
+exclude = [{ path = "vendor/upstream.patch", format = "sdist" }]
